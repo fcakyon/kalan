@@ -11,8 +11,11 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,13 +33,15 @@ const (
 	claudePlatformBase  = "https://platform.claude.com"
 	claudeWebBase       = "https://claude.ai"
 	googleBase          = "https://me.developers.google.com"
+	googleAccountsBase  = "https://accounts.google.com"
 )
 
 var (
-	orgUUIDPattern    = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
-	wizTokenPattern   = regexp.MustCompile(`"SNlM0e":("(?:[^"\\]|\\.)*")`)
-	wizEmailPattern   = regexp.MustCompile(`"oPEP7c":("(?:[^"\\]|\\.)*")`)
-	defaultHTTPClient = &http.Client{
+	errGoogleCreditUnapplied = errors.New("Google Developer credit is not applied to a billing account")
+	orgUUIDPattern           = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
+	wizTokenPattern          = regexp.MustCompile(`"SNlM0e":("(?:[^"\\]|\\.)*")`)
+	wizEmailPattern          = regexp.MustCompile(`"oPEP7c":("(?:[^"\\]|\\.)*")`)
+	defaultHTTPClient        = &http.Client{
 		Timeout: 4 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -748,87 +753,343 @@ func parseClaudeRenewal(body []byte, now time.Time) (string, bool) {
 	return "", true
 }
 
+type googleAccount struct {
+	index int
+	email string
+}
+
+type googleProbeResult struct {
+	email     string
+	credits   *Credits
+	unapplied bool
+}
+
+func readAntigravityEmail() string {
+	dir := strings.TrimSpace(os.Getenv("GEMINI_HOME"))
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return ""
+		}
+		dir = filepath.Join(home, ".gemini")
+	}
+	unified := strings.ToLower(strings.TrimSpace(os.Getenv("AGY_UNIFIED_LOGIN")))
+	allowUnified := unified == "" || unified == "1" || unified == "true" || unified == "on"
+	for _, sub := range []string{"antigravity-cli", "antigravity-acp"} {
+		cliDir := filepath.Join(dir, sub)
+		tokenFile := "antigravity-oauth-token"
+		if allowUnified {
+			if info, err := os.Lstat(filepath.Join(cliDir, tokenFile+"-unified-session")); err == nil && info.Mode().IsRegular() {
+				tokenFile += "-unified"
+			}
+		}
+		if email := readTokenEmail(filepath.Join(cliDir, tokenFile)); email != "" {
+			return email
+		}
+	}
+	return ""
+}
+
+func readTokenEmail(path string) string {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	stat, err := file.Stat()
+	if err != nil || !stat.Mode().IsRegular() {
+		return ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, 64<<10))
+	if err != nil {
+		return ""
+	}
+	var tok struct {
+		IDTokenEmail string `json:"id_token_email"`
+	}
+	if json.Unmarshal(raw, &tok) != nil {
+		return ""
+	}
+	email := strings.ToLower(strings.TrimSpace(tok.IDTokenEmail))
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "@") || !strings.Contains(domain, ".") || strings.ContainsAny(email, " \t\r\n") {
+		return ""
+	}
+	return email
+}
+
+func (f creditFetcher) listGoogleAccounts(ctx context.Context, cookies []browser.Cookie, now time.Time) ([]googleAccount, error) {
+	listURL := googleAccountsBase + "/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard"
+	hdr := browser.Header(cookies, listURL, now)
+	if hdr == "" {
+		return nil, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, listURL, strings.NewReader(" "))
+	if err != nil {
+		return nil, nil
+	}
+	req.Header.Set("Cookie", hdr)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	status, body, err := f.doRequest(req, maxJSONBytes)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}
+	if status != http.StatusOK {
+		return nil, nil
+	}
+	trimmed := bytes.TrimPrefix(bytes.TrimSpace(body), []byte(")]}'"))
+	var outer []any
+	if json.Unmarshal(trimmed, &outer) != nil || len(outer) < 2 {
+		return nil, nil
+	}
+	entries, ok := outer[1].([]any)
+	if !ok {
+		return nil, nil
+	}
+	accounts := make([]googleAccount, 0, len(entries))
+	for i, raw := range entries {
+		entry, ok := raw.([]any)
+		if !ok || len(entry) <= 9 || entry[9] != float64(1) {
+			continue
+		}
+		email := ""
+		if s, ok := entry[3].(string); ok {
+			email = strings.ToLower(strings.TrimSpace(s))
+		}
+		accounts = append(accounts, googleAccount{index: i, email: email})
+	}
+	return accounts, nil
+}
+
+func checkGoogleStatus(ctx context.Context, status int, err error) (bool, error) {
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, errors.New("Google Developer Program request failed")
+	}
+	if isGoogleDenied(status) {
+		return false, nil
+	}
+	if status != http.StatusOK {
+		return false, statusError("Google Developer Program", status)
+	}
+	return true, nil
+}
+
+func (f creditFetcher) probeGoogleAccount(
+	ctx context.Context,
+	cookies []browser.Cookie,
+	pageCookies string,
+	account int,
+	seenEmails map[string]bool,
+	onlyEmail string,
+	now time.Time,
+) (googleProbeResult, bool, error) {
+	pageURL := googleBase + "/benefits?authuser=" + strconv.Itoa(account)
+	status, pageBody, err := f.doGET(ctx, pageURL, pageCookies, "text/html", maxHTMLBytes, nil)
+	if ok, err := checkGoogleStatus(ctx, status, err); !ok {
+		return googleProbeResult{}, false, err
+	}
+	token := wizValue(pageBody, wizTokenPattern)
+	if token == "" {
+		return googleProbeResult{}, false, nil
+	}
+	email := strings.ToLower(wizValue(pageBody, wizEmailPattern))
+	if email == "" || seenEmails[email] {
+		return googleProbeResult{}, false, nil
+	}
+	if onlyEmail != "" && email != onlyEmail {
+		return googleProbeResult{email: email}, true, nil
+	}
+
+	rpcURL := fmt.Sprintf("%s/_/GoogleDeveloperProfile/data/batchexecute?rpcids=Ro0AYc&source-path=%%2Fbenefits&hl=en&authuser=%d&rt=c", googleBase, account)
+	form := url.Values{
+		"f.req": {`[[["Ro0AYc","[]",null,"generic"]]]`},
+		"at":    {token},
+	}
+	rReq, err := http.NewRequestWithContext(ctx, http.MethodPost, rpcURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return googleProbeResult{}, false, err
+	}
+	rReq.Header.Set("Cookie", browser.Header(cookies, rpcURL, now))
+	rReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rReq.Header.Set("Origin", googleBase)
+	rReq.Header.Set("Referer", googleBase+"/benefits")
+	rStatus, rBody, err := f.doRequest(rReq, maxJSONBytes)
+	if ok, err := checkGoogleStatus(ctx, rStatus, err); !ok {
+		return googleProbeResult{}, false, err
+	}
+	credits, wasUnapplied, err := parseGoogleDeveloperCredits(rBody, now)
+	if err != nil {
+		return googleProbeResult{}, false, err
+	}
+	return googleProbeResult{email: email, credits: credits, unapplied: wasUnapplied}, false, nil
+}
+
 func (f creditFetcher) fetchAntigravity(ctx context.Context, now time.Time) (*Credits, string, bool, error) {
-	profiles, accessErr := f.store.CookieProfiles(ctx, []string{"me.developers.google.com", "google.com"}, nil)
+	profiles, accessErr := f.store.CookieProfiles(ctx, []string{"me.developers.google.com", "accounts.google.com", "google.com"}, nil)
 	if ctx.Err() != nil {
 		return nil, "", false, ctx.Err()
 	}
-	var signedIn, rejected, unapplied bool
-	for _, p := range profiles {
-		emails := make(map[string]bool)
-		profileSignedIn := false
-		for account := 0; account < 8; account++ {
-			pageURL := fmt.Sprintf("%s/benefits?authuser=%d", googleBase, account)
-			pageCookies := browser.Header(p.Cookies, pageURL, now)
-			if pageCookies == "" {
-				break
-			}
-			status, pageBody, err := f.doGET(ctx, pageURL, pageCookies, "text/html", maxHTMLBytes, nil)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, "", false, ctx.Err()
-				}
-				return nil, "", false, errors.New("Google Developer Program request failed")
-			}
-			if isGoogleDenied(status) {
-				break
-			}
-			if status != http.StatusOK {
-				return nil, "", false, statusError("Google Developer Program", status)
-			}
-			token := wizValue(pageBody, wizTokenPattern)
-			email := wizValue(pageBody, wizEmailPattern)
-			if token == "" || email == "" || emails[email] {
-				break
-			}
+	targetEmail := readAntigravityEmail()
+	type profileState struct {
+		benefitsHeader string
+		accounts       []googleAccount
+		listTried      bool
+		listMismatch   bool
+		probed         map[int]bool
+		emails         map[string]bool
+	}
+	states := make([]profileState, len(profiles))
+	for i, p := range profiles {
+		states[i].benefitsHeader = browser.Header(p.Cookies, googleBase+"/benefits", now)
+	}
+	var signedIn, rejected, unapplied, targetMatched bool
+	var fallbackCredits *Credits
 
-			rpcURL := fmt.Sprintf("%s/_/GoogleDeveloperProfile/data/batchexecute?rpcids=Ro0AYc&source-path=%%2Fbenefits&hl=en&authuser=%d&rt=c", googleBase, account)
-			form := url.Values{
-				"f.req": {`[[["Ro0AYc","[]",null,"generic"]]]`},
-				"at":    {token},
-			}
-			rReq, err := http.NewRequestWithContext(ctx, http.MethodPost, rpcURL, strings.NewReader(form.Encode()))
-			if err != nil {
-				return nil, "", false, err
-			}
-			rReq.Header.Set("Cookie", browser.Header(p.Cookies, rpcURL, now))
-			rReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			rReq.Header.Set("Origin", googleBase)
-			rReq.Header.Set("Referer", googleBase+"/benefits")
-			rStatus, rBody, err := f.doRequest(rReq, maxJSONBytes)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, "", false, ctx.Err()
+	loadAccounts := func(i int) error {
+		if states[i].listTried {
+			return nil
+		}
+		accounts, err := f.listGoogleAccounts(ctx, profiles[i].Cookies, now)
+		if err != nil {
+			return err
+		}
+		states[i].listTried = true
+		states[i].accounts = accounts
+		return nil
+	}
+	recordProbe := func(i, idx int, onlyEmail string) (*Credits, bool, error) {
+		if states[i].probed[idx] {
+			return nil, false, nil
+		}
+		res, skippedRPC, err := f.probeGoogleAccount(ctx, profiles[i].Cookies, states[i].benefitsHeader, idx, states[i].emails, onlyEmail, now)
+		if err != nil || res.email == "" {
+			if err == nil {
+				if states[i].probed == nil {
+					states[i].probed = make(map[int]bool)
 				}
-				return nil, "", false, errors.New("Google Developer Program request failed")
+				states[i].probed[idx] = true
 			}
-			if isGoogleDenied(rStatus) {
-				break
+			return nil, false, err
+		}
+		if !skippedRPC {
+			if states[i].probed == nil {
+				states[i].probed = make(map[int]bool)
 			}
-			if rStatus != http.StatusOK {
-				return nil, "", false, statusError("Google Developer Program", rStatus)
+			states[i].probed[idx] = true
+		}
+		if states[i].emails == nil {
+			states[i].emails = make(map[string]bool)
+		}
+		states[i].emails[res.email] = true
+		signedIn = true
+		if targetEmail != "" && res.email == targetEmail {
+			targetMatched = true
+			if res.credits != nil {
+				return res.credits, true, nil
 			}
-			emails[email] = true
-			profileSignedIn = true
-			signedIn = true
-
-			credits, wasUnapplied, err := parseGoogleDeveloperCredits(rBody, now)
-			if err != nil {
-				return nil, "", false, err
+			if res.unapplied {
+				return nil, true, errGoogleCreditUnapplied
 			}
-			if credits != nil {
-				return credits, "", false, nil
+			return nil, true, nil
+		}
+		if skippedRPC {
+			return nil, false, nil
+		}
+		if res.credits != nil {
+			if targetEmail == "" {
+				return res.credits, false, nil
 			}
-			if wasUnapplied {
-				unapplied = true
+			if fallbackCredits == nil {
+				fallbackCredits = res.credits
 			}
 		}
-		if !profileSignedIn {
+		if res.unapplied {
+			unapplied = true
+		}
+		return nil, false, nil
+	}
+
+	if targetEmail != "" {
+		for i := range profiles {
+			if states[i].benefitsHeader == "" {
+				continue
+			}
+			if err := loadAccounts(i); err != nil {
+				return nil, "", false, err
+			}
+			for _, acct := range states[i].accounts {
+				if acct.email != targetEmail {
+					continue
+				}
+				credits, matched, err := recordProbe(i, acct.index, targetEmail)
+				if err != nil || credits != nil {
+					return credits, "", false, err
+				}
+				if !matched {
+					states[i].listMismatch = true
+				}
+			}
+		}
+	}
+
+	for i := range profiles {
+		if states[i].benefitsHeader == "" {
+			rejected = true
+			continue
+		}
+		if err := loadAccounts(i); err != nil {
+			return nil, "", false, err
+		}
+		hasList := len(states[i].accounts) > 0
+		if fallbackCredits != nil && hasList && !states[i].listMismatch {
+			continue
+		}
+		var indices []int
+		if hasList && !states[i].listMismatch {
+			indices = make([]int, 0, len(states[i].accounts))
+			for _, acct := range states[i].accounts {
+				indices = append(indices, acct.index)
+			}
+		} else {
+			indices = []int{0, 1, 2, 3, 4, 5, 6, 7}
+			for _, acct := range states[i].accounts {
+				if acct.index >= 8 {
+					indices = append(indices, acct.index)
+				}
+			}
+		}
+		for _, idx := range indices {
+			onlyEmail := ""
+			if fallbackCredits != nil {
+				onlyEmail = targetEmail
+			}
+			credits, _, err := recordProbe(i, idx, onlyEmail)
+			if err != nil || credits != nil {
+				return credits, "", false, err
+			}
+			if fallbackCredits != nil && hasList && !states[i].listMismatch {
+				break
+			}
+		}
+		if len(states[i].emails) == 0 {
 			rejected = true
 		}
 	}
-	if unapplied {
-		return nil, "", false, errors.New("Google Developer credit is not applied to a billing account")
+	if fallbackCredits != nil {
+		return fallbackCredits, "", false, nil
+	}
+	if unapplied && !targetMatched {
+		return nil, "", false, errGoogleCreditUnapplied
 	}
 	return nil, "", false, sessionOutcome(ctx, "Google Developer Program", "me.developers.google.com/benefits", signedIn, rejected, accessErr)
 }
