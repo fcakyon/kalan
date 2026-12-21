@@ -6,36 +6,39 @@
 
 ## Run
 
-From this checkout with Go 1.24 or newer, run `go install ./cmd/kalan`. The binary runs on macOS, Linux and Windows without Node or CodexBar.
+From this checkout with Go 1.26 or newer, run `go install ./cmd/kalan`. The binary runs on macOS, Linux and Windows without Node, a browser extension, a debug port or CodexBar.
 
 ```sh
-kalan                 # signed-in provider CLIs
-kalan --json claude   # one provider, including model-specific limits
-kalan --credits       # saved balances only
-kalan --demo          # try it offline
+kalan               # signed-in provider CLIs and subscription API credits
+kalan --json claude # one provider, including model-specific limits
+kalan --credits     # subscription API credits only (cached for 5m)
+kalan --refresh     # bypass cached credits and read browsers now
+kalan --demo        # try it offline
 ```
 
 Kalan asks `codex`, `claude` and `agy` for usage in parallel. Each bar shows what’s left. The tick marks even spending over a quota window or dated grant. **+10pp** means you have ten percentage points more than that pace would leave.
 
-## Add API credits
+## Subscription API credits
 
-Load [extension](extension) unpacked in Chrome’s developer mode. Open a page below in English, click **Kalan → Save to Kalan**, then follow the one-time `kalan connect` prompt. Save each page again to refresh its snapshot.
+Kalan reads signed-in browser sessions in read-only mode to fetch subscription API credits for all three platforms. No Chrome extension and no remote debugging port are needed.
 
-| Provider | Balance | Timing |
-| --- | --- | --- |
-| OpenAI | [Available grants](https://platform.openai.com/settings/organization/billing/credit-grants) across grant types | [ChatGPT plan renewal](https://chatgpt.com/settings/billing) |
-| Claude | [Promotional API credits](https://platform.claude.com/spending/billing) | [Next credit](https://claude.ai/settings/billing) |
-| Google Developer | [Monthly benefit](https://me.developers.google.com/benefits) in the original currency | Benefit expiry only |
+| Provider | Browser source | Endpoint | Timing |
+| --- | --- | --- | --- |
+| OpenAI | `platform.openai.com` local storage (`oai-auth:onboard`) and `chatgpt.com` cookies | `/v1/dashboard/onboarding/login`, `/v1/dashboard/billing/credit_grants` | ChatGPT plan renewal (`/backend-api/subscriptions`) |
+| Claude | `platform.claude.com` and `claude.ai` cookies (`sessionKey`) | `/api/organizations/{id}/prepaid/credits` | Next credit (`/subscription_details`) |
+| Google Developer | `me.developers.google.com` and `google.com` cookies | `batchexecute` (`Ro0AYc`) | Annual benefit expiry only |
 
-Balances show their age. A zero means the page reported zero. Plan renewals and grant expirations are separate. Google’s annual expiration doesn’t tell us the next monthly grant date.
+Results are cached for 5 minutes per profile (1 minute after transient errors). Pass `--refresh` to read browsers immediately. Balances show their age, and an explicit zero means the provider reported zero. Plan renewals and grant expirations stay separate. Google’s annual expiration doesn’t tell us the next monthly grant date.
+
+On macOS, reading Safari or Chromium browser profiles requires Full Disk Access for the calling terminal or host app, and decrypting Chromium cookies uses the browser's Safe Storage item in Keychain. Kalan only reads cookies and local storage from disposable copies and never rotates, refreshes, logs or saves browser credentials. Access denials are not cached so another caller with permission can read right away.
 
 <details>
 <summary>Profiles, privacy and the Go API</summary>
 
-The extension reads the selected billing page when clicked. Only the normalized amounts, currency, dates, provider and chosen profile go to the local binary. No cookies or page text are saved. Reconnect if the binary moves.
+`kalan --profile work` selects a separate local cache and filters browser profiles by directory name, display name or email. The default profile scans all discovered browser profiles. Sign in to the matching account in each provider CLI separately.
 
-Use the same profile for both billing pages of one account. `kalan --profile work` selects those saved credits. Sign in to the matching account in each provider CLI separately.
+Only normalized amounts, currency, dates and cache metadata are written to disk under your user config directory. No cookies, JWTs, session keys or page text are saved.
 
-Go callers can import `github.com/fcakyon/kalan` and call `ReadLimits(ctx, provider)` and `ReadCredits(profile, provider, time.Now())`. JSON reports include reset timestamps when supplied. A missing balance omits `credits`. A failed quota read sets `limitsError`.
+Go callers can import `github.com/fcakyon/kalan` and call `ReadLimits(ctx, provider)`, `ReadCredits(ctx, profile, provider, time.Now())` and `RefreshCredits(ctx, profile, provider, time.Now())`. JSON reports include reset timestamps when supplied. A missing balance omits `credits`. A failed quota read sets `limitsError`, and a failed credit read sets `creditsError`.
 
 </details>
