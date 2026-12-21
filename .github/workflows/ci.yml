@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: shellcheck packaging/build.sh
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: node --test extension/*.test.js
+      - run: go build -o "$RUNNER_TEMP/kalan" ./cmd/kalan
+      - run: '"$RUNNER_TEMP/kalan" --demo --json | jq -e . > /dev/null'
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: packaging/build.sh "$GITHUB_REF_NAME" dist
+      - run: |
+          cd dist
+          sha256sum --check checksums.txt
+          npm install --ignore-scripts --no-audit ./kalan-npm.tgz
+          test "$(node_modules/.bin/kalan --version)" = "kalan ${GITHUB_REF_NAME#v}"
+      - run: gh release create "$GITHUB_REF_NAME" dist/kalan* dist/checksums.txt --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

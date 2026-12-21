@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Kalan",
+  "description": "Save the credit balance or renewal date on this billing page to your local Kalan profile.",
+  "version": "0.1.0",
+  "minimum_chrome_version": "120",
+  "permissions": ["activeTab", "scripting", "nativeMessaging", "storage"],
+  "action": { "default_popup": "popup.html" }
+}

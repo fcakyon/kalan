@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 84 84" width="84" height="84">
+  <title>Kalan</title>
+  <rect width="84" height="84" rx="21" fill="#111b22"/>
+  <path fill="#8af1cb" d="M19 19h11v19l19-19h15L41 42l23 23H49L30 46v19H19z"/>
+  <path fill="#ffb588" d="M54 42l11-11v22z"/>
+</svg>
