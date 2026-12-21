@@ -4,9 +4,46 @@
 
 ![Animated terminal preview of Kalan showing sample quota windows, reset times and credit balances](docs/assets/terminal.svg)
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/fcakyon/kalan/main/install.sh | sh
+```
+
+<details>
+<summary>Windows, npm, Scoop, Go and prebuilt binaries</summary>
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://raw.githubusercontent.com/fcakyon/kalan/main/install.ps1 | iex
+```
+
+**npm (macOS, Linux, Windows)**
+
+```sh
+npm install -g https://github.com/fcakyon/kalan/releases/latest/download/kalan-npm.tgz
+```
+
+**Scoop (Windows)**
+
+```powershell
+scoop install https://github.com/fcakyon/kalan/releases/latest/download/kalan.json
+```
+
+**Go (1.26+)**
+
+```sh
+go install github.com/fcakyon/kalan/cmd/kalan@latest
+```
+
+Prebuilt archives (`darwin`, `linux`, `windows` for `arm64` and `amd64`), `checksums.txt`, `kalan.rb` and `kalan.json` are attached to [the latest release](https://github.com/fcakyon/kalan/releases/latest).
+
+</details>
+
 ## Run
 
-From this checkout with Go 1.26 or newer, run `go install ./cmd/kalan`. The binary runs on macOS, Linux and Windows without Node, a browser extension, a debug port or CodexBar.
+The binary runs on macOS, Linux and Windows without Node, a browser extension, a debug port or CodexBar.
 
 ```sh
 kalan               # signed-in provider CLIs and subscription API credits
