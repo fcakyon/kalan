@@ -95,7 +95,7 @@ func buildBinaryCookies(records []struct {
 	return out.Bytes()
 }
 
-func encryptCBC(t *testing.T, key []byte, hostKey, value string, dbVersion int) []byte {
+func encryptCBC(t *testing.T, prefix string, key []byte, hostKey, value string, dbVersion int) []byte {
 	t.Helper()
 	var plain []byte
 	if dbVersion >= 24 {
@@ -112,7 +112,7 @@ func encryptCBC(t *testing.T, key []byte, hostKey, value string, dbVersion int) 
 	out := make([]byte, len(plain))
 	iv := bytes.Repeat([]byte{0x20}, aes.BlockSize)
 	cipher.NewCBCEncrypter(block, iv).CryptBlocks(out, plain)
-	return append([]byte("v10"), out...)
+	return append([]byte(prefix), out...)
 }
 
 func encryptGCM(t *testing.T, key []byte, hostKey, value string, dbVersion int) []byte {
@@ -283,10 +283,10 @@ func TestChromiumCryptoAndSQLite(t *testing.T) {
 	}
 
 	// CBC v23 and v24 round-trip and host-binding rejection.
-	if got, ok := decryptChromiumCBC(encryptCBC(t, cbcKey, ".claude.com", "val23", 23), cbcKey, ".claude.com", 23); !ok || got != "val23" {
+	if got, ok := decryptChromiumCBC(encryptCBC(t, "v10", cbcKey, ".claude.com", "val23", 23), cbcKey, ".claude.com", 23); !ok || got != "val23" {
 		t.Fatalf("v23 CBC decrypt failed: %q %v", got, ok)
 	}
-	enc24 := encryptCBC(t, cbcKey, ".claude.com", "val24", 24)
+	enc24 := encryptCBC(t, "v10", cbcKey, ".claude.com", "val24", 24)
 	if got, ok := decryptChromiumCBC(enc24, cbcKey, ".claude.com", 24); !ok || got != "val24" {
 		t.Fatalf("v24 CBC decrypt failed: %q %v", got, ok)
 	}
@@ -305,17 +305,29 @@ func TestChromiumCryptoAndSQLite(t *testing.T) {
 	}
 
 	// End-to-end WAL SQLite merge (Network/Cookies vs Cookies), far-future expiry, and lazy key lookup.
+	// Use v11 on CBC platforms so Linux routes through keyProvider rather than the v10 peanuts key.
+	storeKey := cbcKey
+	encryptCookie := func(host, val string) []byte {
+		return encryptCBC(t, "v11", cbcKey, host, val, 24)
+	}
+	if runtime.GOOS == "windows" {
+		storeKey = gcmKey
+		encryptCookie = func(host, val string) []byte {
+			return encryptGCM(t, gcmKey, host, val, 24)
+		}
+	}
+
 	home := t.TempDir()
 	root := testChromeRoot(home)
 	netDB := filepath.Join(root, "Default", "Network", "Cookies")
 	legDB := filepath.Join(root, "Default", "Cookies")
 	farFutureWebKit := (time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC).Unix() + 11644473600) * 1_000_000
 	makeChromiumCookieDB(t, netDB, 24, true, []testCookieRow{
-		{".claude.com", "sessionKey", "/", "", encryptCBC(t, cbcKey, ".claude.com", "net-val", 24), futureWebKit, 1, 1},
-		{".claude.com", "farFuture", "/", "", encryptCBC(t, cbcKey, ".claude.com", "year-2500", 24), farFutureWebKit, 1, 1},
+		{".claude.com", "sessionKey", "/", "", encryptCookie(".claude.com", "net-val"), futureWebKit, 1, 1},
+		{".claude.com", "farFuture", "/", "", encryptCookie(".claude.com", "year-2500"), farFutureWebKit, 1, 1},
 	})
 	makeChromiumCookieDB(t, legDB, 24, false, []testCookieRow{
-		{".claude.com", "sessionKey", "/", "", encryptCBC(t, cbcKey, ".claude.com", "newer-leg-val", 24), newerWebKit, 1, 1},
+		{".claude.com", "sessionKey", "/", "", encryptCookie(".claude.com", "newer-leg-val"), newerWebKit, 1, 1},
 	})
 
 	calls := 0
@@ -325,7 +337,7 @@ func TestChromiumCryptoAndSQLite(t *testing.T) {
 		keys:     newKeyCache(),
 		keyProvider: func(_ context.Context, _ browserRoot) ([]byte, error) {
 			calls++
-			return cbcKey, nil
+			return storeKey, nil
 		},
 	}
 
@@ -333,17 +345,6 @@ func TestChromiumCryptoAndSQLite(t *testing.T) {
 	profiles, _ := store.CookieProfiles(t.Context(), []string{"claude.com"}, []string{"missingCookie"})
 	if len(profiles) != 0 || calls != 0 {
 		t.Fatalf("expected lazy skip, got profiles=%d calls=%d", len(profiles), calls)
-	}
-
-	if runtime.GOOS == "windows" {
-		// Windows live decryptor uses GCM. Verify readChromiumCookies directly with CBC.
-		got, err := readChromiumCookies(netDB, []string{"claude.com"}, []string{"sessionKey"}, now, func(enc []byte, host string, v int) (string, bool) {
-			return decryptChromiumCBC(enc, cbcKey, host, v)
-		})
-		if err != nil || len(got) != 2 {
-			t.Fatalf("readChromiumCookies failed: %+v %v", got, err)
-		}
-		return
 	}
 
 	profiles, accessErr := store.CookieProfiles(t.Context(), []string{"claude.com"}, []string{"sessionKey"})
@@ -376,6 +377,33 @@ func TestChromiumCryptoAndSQLite(t *testing.T) {
 	_, accessErr = deniedStore.CookieProfiles(t.Context(), []string{"claude.com"}, []string{"sessionKey"})
 	if accessErr == nil || !errors.Is(accessErr, ErrAccessDenied) {
 		t.Fatalf("expected ErrAccessDenied, got %v", accessErr)
+	}
+
+	// Verify Linux v10 cookies decrypt with the peanuts key without querying keyProvider.
+	if runtime.GOOS == "linux" {
+		peanutsKey, err := deriveChromiumCBCKey("peanuts", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v10Home := t.TempDir()
+		v10DB := filepath.Join(testChromeRoot(v10Home), "Default", "Network", "Cookies")
+		makeChromiumCookieDB(t, v10DB, 24, false, []testCookieRow{
+			{".claude.com", "sessionKey", "/", "", encryptCBC(t, "v10", peanutsKey, ".claude.com", "peanuts-val", 24), futureWebKit, 1, 1},
+		})
+		v10Calls := 0
+		v10Store := &Store{
+			homeDirs: []string{v10Home},
+			now:      func() time.Time { return now },
+			keys:     newKeyCache(),
+			keyProvider: func(_ context.Context, _ browserRoot) ([]byte, error) {
+				v10Calls++
+				return nil, ErrAccessDenied
+			},
+		}
+		got, err := v10Store.CookieProfiles(t.Context(), []string{"claude.com"}, []string{"sessionKey"})
+		if err != nil || len(got) != 1 || len(got[0].Cookies) != 1 || got[0].Cookies[0].Value != "peanuts-val" || v10Calls != 0 {
+			t.Fatalf("unexpected Linux v10 cookies: %+v err=%v calls=%d", got, err, v10Calls)
+		}
 	}
 }
 
