@@ -7,9 +7,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"slices"
-	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fcakyon/kalan"
@@ -23,22 +24,16 @@ func main() {
 }
 
 func run() error {
-	if len(os.Args) > 1 && strings.HasPrefix(os.Args[1], "chrome-extension://") {
-		return native(os.Stdin, os.Stdout)
-	}
-	if len(os.Args) > 1 && os.Args[1] == "connect" {
-		if len(os.Args) != 3 {
-			return errors.New("usage: kalan connect EXTENSION_ID")
-		}
-		return connect(os.Args[2])
-	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	asJSON := flag.Bool("json", false, "write machine-readable reports")
 	demo := flag.Bool("demo", false, "show sample data offline")
-	profile := flag.String("profile", "default", "local billing profile (CLI logins are inherited)")
-	creditsOnly := flag.Bool("credits", false, "read local credits without calling provider CLIs")
+	profile := flag.String("profile", "default", "browser profile filter or local cache name (CLI logins are inherited)")
+	creditsOnly := flag.Bool("credits", false, "read subscription API credits without calling provider CLIs")
+	refresh := flag.Bool("refresh", false, "bypass cached credits and read browsers now")
 	showVersion := flag.Bool("version", false, "print the version")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: kalan [options] [codex|claude|antigravity]\n       kalan connect EXTENSION_ID")
+		fmt.Fprintln(os.Stderr, "Usage: kalan [options] [codex|claude|antigravity]")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -71,12 +66,16 @@ func run() error {
 				return
 			}
 			var err error
-			r.Credits, r.Renews, err = kalan.ReadCredits(*profile, p, now)
+			if *refresh {
+				r.Credits, r.Renews, err = kalan.RefreshCredits(ctx, *profile, p, now)
+			} else {
+				r.Credits, r.Renews, err = kalan.ReadCredits(ctx, *profile, p, now)
+			}
 			if err != nil {
 				r.CreditsError = err.Error()
 			}
 			if !*creditsOnly {
-				r.Windows, err = kalan.ReadLimits(context.Background(), p)
+				r.Windows, err = kalan.ReadLimits(ctx, p)
 				if err != nil {
 					r.LimitsError = err.Error()
 				}

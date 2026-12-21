@@ -1,30 +1,30 @@
 package kalan
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"time"
+
+	"github.com/fcakyon/kalan/internal/browser"
 )
 
-// Observation contains either a balance from the billing page or a separately
-// reported renewal. A missing balance must never become a zero.
-type Observation struct {
-	Profile   string   `json:"profile"`
-	Provider  Provider `json:"provider"`
-	Currency  string   `json:"currency,omitempty"`
-	Remaining *float64 `json:"remaining,omitempty"`
-	Granted   float64  `json:"granted,omitempty"`
-	Issued    string   `json:"issued,omitempty"`
-	Expires   string   `json:"expires,omitempty"`
-	Renews    string   `json:"renews,omitempty"`
-}
+const (
+	creditsCacheTTL = 5 * time.Minute
+	creditsErrorTTL = 1 * time.Minute
+)
 
 var profileName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,39}$`)
 var currencyCode = regexp.MustCompile(`^[A-Z]{3}$`)
+
+type syncMeta struct {
+	CheckedAt time.Time `json:"checkedAt"`
+	OK        bool      `json:"ok"`
+	Error     string    `json:"error,omitempty"`
+}
 
 func creditDir(profile string, provider Provider) (string, error) {
 	if !profileName.MatchString(profile) {
@@ -49,34 +49,7 @@ func date(value string) (time.Time, error) {
 	return time.Parse(time.RFC3339, value)
 }
 
-// Save records a user-selected billing page in the local profile. Separate
-// files let the two pages update in any order without overwriting each other.
-func Save(o Observation) error {
-	dir, err := creditDir(o.Profile, o.Provider)
-	if err != nil {
-		return err
-	}
-	for _, d := range []string{o.Issued, o.Expires, o.Renews} {
-		if d != "" {
-			if _, err := date(d); err != nil {
-				return fmt.Errorf("invalid billing date: %w", err)
-			}
-		}
-	}
-	name := "renewal.json"
-	var data any = o.Renews
-	if o.Remaining != nil {
-		if o.Renews != "" {
-			return errors.New("save grants and renewals separately")
-		}
-		if !currencyCode.MatchString(o.Currency) || *o.Remaining < 0 || o.Granted <= 0 || *o.Remaining > o.Granted {
-			return errors.New("invalid grant amount or currency")
-		}
-		name = "grant.json"
-		data = Credits{Currency: o.Currency, Remaining: *o.Remaining, Granted: o.Granted, Issued: o.Issued, Expires: o.Expires, CheckedAt: time.Now().UTC()}
-	} else if o.Renews == "" {
-		return errors.New("no credit balance or renewal date")
-	}
+func writeJSON(dir, name string, data any) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -102,6 +75,30 @@ func (c Credits) expiration() (time.Time, error) {
 	return end, err
 }
 
+// DisplayExpiry formats a credit expiration timestamp as a calendar date.
+func (c Credits) DisplayExpiry() string {
+	return formatCalendarDate(c.Expires)
+}
+
+func formatCalendarDate(raw string) string {
+	if len(raw) == len(time.DateOnly) {
+		return raw
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return raw
+	}
+	return formatCalendarTime(t)
+}
+
+func formatCalendarTime(t time.Time) string {
+	u := t.UTC()
+	if u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 {
+		return u.Format(time.DateOnly)
+	}
+	return t.In(time.Local).Format(time.DateOnly)
+}
+
 // CreditPaceRemaining uses the lifetime of a dated grant. Google's annual
 // benefit period does not describe the monthly spending window.
 func (r Report) CreditPaceRemaining(now time.Time) (float64, bool) {
@@ -120,9 +117,24 @@ func (r Report) CreditPaceRemaining(now time.Time) (float64, bool) {
 	return 100 * float64(end.Sub(now)) / float64(end.Sub(start)), true
 }
 
-// ReadCredits loads the latest observation and drops dates that have passed.
-// A date-only expiration is valid through that day in the user's time zone.
-func ReadCredits(profile string, provider Provider, now time.Time) (*Credits, string, error) {
+// ReadCredits returns cached API credits when fresh, otherwise refreshes from local browser sessions.
+func ReadCredits(ctx context.Context, profile string, provider Provider, now time.Time) (*Credits, string, error) {
+	return readCreditsWith(ctx, profile, provider, now, false, newDefaultFetcher(profile).fetch)
+}
+
+// RefreshCredits bypasses the local cache and reads subscription API credits from local browser sessions.
+func RefreshCredits(ctx context.Context, profile string, provider Provider, now time.Time) (*Credits, string, error) {
+	return readCreditsWith(ctx, profile, provider, now, true, newDefaultFetcher(profile).fetch)
+}
+
+func readCreditsWith(
+	ctx context.Context,
+	profile string,
+	provider Provider,
+	now time.Time,
+	force bool,
+	fetch func(context.Context, Provider, time.Time) (*Credits, string, bool, error),
+) (*Credits, string, error) {
 	dir, err := creditDir(profile, provider)
 	if err != nil {
 		return nil, "", err
@@ -137,10 +149,14 @@ func ReadCredits(profile string, provider Provider, now time.Time) (*Credits, st
 		}
 		return json.Unmarshal(b, dest)
 	}
-	var grant *Credits
-	var renewal string
+	var (
+		grant   *Credits
+		renewal string
+		meta    *syncMeta
+	)
 	grantErr := read("grant.json", &grant)
 	renewalErr := read("renewal.json", &renewal)
+	_ = read("meta.json", &meta)
 	if grantErr != nil {
 		grant = nil
 	}
@@ -166,5 +182,45 @@ func ReadCredits(profile string, provider Provider, now time.Time) (*Credits, st
 			renewal = ""
 		}
 	}
-	return grant, renewal, errors.Join(grantErr, renewalErr)
+	if !force && meta != nil && !meta.CheckedAt.IsZero() {
+		age := now.Sub(meta.CheckedAt)
+		if meta.OK && age >= 0 && age < creditsCacheTTL {
+			return grant, renewal, errors.Join(grantErr, renewalErr)
+		}
+		if !meta.OK && age >= 0 && age < creditsErrorTTL && meta.Error != "" {
+			return grant, renewal, errors.Join(grantErr, renewalErr, errors.New(meta.Error))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return grant, renewal, err
+	}
+	newGrant, newRenewal, renewalOK, fetchErr := fetch(ctx, provider, now)
+	if fetchErr != nil {
+		// Never persist OS privacy/keychain denials or cancellations so the next run retries immediately.
+		if ctx.Err() == nil && !errors.Is(fetchErr, browser.ErrAccessDenied) && !errors.Is(fetchErr, context.Canceled) && !errors.Is(fetchErr, context.DeadlineExceeded) {
+			_ = writeJSON(dir, "meta.json", syncMeta{CheckedAt: now.UTC(), OK: false, Error: fetchErr.Error()})
+		}
+		return grant, renewal, fetchErr
+	}
+	if newGrant != nil {
+		if err := writeJSON(dir, "grant.json", newGrant); err != nil {
+			return newGrant, renewal, err
+		}
+	} else if err := os.Remove(filepath.Join(dir, "grant.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, renewal, err
+	}
+	if renewalOK {
+		if newRenewal != "" {
+			if err := writeJSON(dir, "renewal.json", newRenewal); err != nil {
+				return newGrant, newRenewal, err
+			}
+			renewal = newRenewal
+		} else if err := os.Remove(filepath.Join(dir, "renewal.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return newGrant, "", err
+		} else {
+			renewal = ""
+		}
+	}
+	_ = writeJSON(dir, "meta.json", syncMeta{CheckedAt: now.UTC(), OK: true})
+	return newGrant, renewal, nil
 }

@@ -102,10 +102,10 @@ func render(out io.Writer, reports []kalan.Report, now time.Time, color bool) {
 			}
 			fmt.Fprintf(out, "  %-18s  %s  %s  %s%s%s\n", "API credits", meter(100*c.Remaining/c.Granted, tick, inks, muted, reset), amount, muted, saved, reset)
 			if c.Expires != "" {
-				fmt.Fprintf(out, "  %sExpires %s%s\n", muted, c.Expires, reset)
+				fmt.Fprintf(out, "  %sExpires %s%s\n", muted, c.DisplayExpiry(), reset)
 			}
 		} else if r.CreditsError == "" {
-			fmt.Fprintln(out, "  "+muted+"No current credit snapshot"+reset)
+			fmt.Fprintln(out, "  "+muted+"No active API credits"+reset)
 		}
 		if r.CreditsError != "" {
 			fmt.Fprintln(out, "  "+r.CreditsError)

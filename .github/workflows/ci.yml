@@ -18,13 +18,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
       - run: shellcheck packaging/build.sh
       - run: go vet ./...
       - run: go test -race ./...
-      - run: node --test extension/*.test.js
       - run: go build -o "$RUNNER_TEMP/kalan" ./cmd/kalan
       - run: '"$RUNNER_TEMP/kalan" --demo --json | jq -e . > /dev/null'
 

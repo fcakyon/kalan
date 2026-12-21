@@ -1,4 +1,4 @@
-// Package kalan reads AI subscription limits and local billing snapshots.
+// Package kalan reads AI subscription limits and subscription API credits.
 package kalan
 
 import "time"

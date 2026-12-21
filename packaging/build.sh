@@ -3,7 +3,9 @@ set -euo pipefail
 export COPYFILE_DISABLE=1
 
 tag=${1:?usage: build.sh vX.Y.Z output-directory}
-[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected vX.Y.Z" >&2; exit 1; }
+[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+  echo "Expected vX.Y.Z" >&2; exit 1
+}
 version=${tag#v}
 repo=https://github.com/fcakyon/kalan
 base=$repo/releases/download/$tag
@@ -30,9 +32,7 @@ for os in darwin linux windows; do
   done
 done
 
-jq --arg version "$version" '.version = $version' extension/manifest.json >"$tmp/manifest.json"
-zip -jq -MM "$out/kalan-extension.zip" "$tmp/manifest.json" extension/{popup.html,popup.js,reader.js}
-cat >"$pkg/package.json" <<JSON
+cat > "$pkg/package.json" << JSON
 {
   "name": "kalan",
   "version": "$version",
@@ -48,7 +48,7 @@ tar -czf "$out/kalan-npm.tgz" -C "$tmp" package
 
 cd "$out"
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
-cat >kalan.rb <<RUBY
+cat > kalan.rb << RUBY
 class Kalan < Formula
   desc "Check AI usage, reset times and subscription credits"
   homepage "$repo"
@@ -56,7 +56,7 @@ class Kalan < Formula
   license "MIT"
 RUBY
 for os in darwin linux; do
-  cat >>kalan.rb <<RUBY
+  cat >> kalan.rb << RUBY
 
   on_${os/darwin/macos} do
     on_arm do
@@ -70,7 +70,7 @@ for os in darwin linux; do
   end
 RUBY
 done
-cat >>kalan.rb <<'RUBY'
+cat >> kalan.rb << 'RUBY'
 
   def install
     bin.install "kalan"
@@ -78,7 +78,7 @@ cat >>kalan.rb <<'RUBY'
 end
 RUBY
 
-cat >kalan.json <<JSON
+cat > kalan.json << JSON
 {
   "version": "$version",
   "homepage": "$repo",
