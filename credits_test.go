@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,8 @@ func setupTestEnv(t *testing.T) string {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
 	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("GEMINI_HOME", "")
+	t.Setenv("AGY_UNIFIED_LOGIN", "")
 	return home
 }
 
@@ -382,6 +385,162 @@ func TestAntigravityFetch(t *testing.T) {
 	if got, wasUnapplied, err := parseGoogleDeveloperCredits([]byte(mixed), now); err != nil || wasUnapplied || got == nil || got.Remaining != 15 {
 		t.Fatalf("expected active applied credit after expired unapplied benefit, got %+v unapplied=%v err=%v", got, wasUnapplied, err)
 	}
+
+	// Target email from antigravity-oauth-token jumps straight to idx=5 past a signed-out gap at idx=3,
+	// beats another account's credit at idx=0, and preserves explicit zero balance when units/nanos are omitted.
+	zeroBenefit := `[[[19,2,null,null,null,null,null,null,[1],[null,[1825584578,219316075],0,2,"",null,[["TRY",4983,710000000],["TRY"],"billingAccounts/Z"],null,null,null,null,null,null,null,null,22,[1794048578,219316075]]]]]`
+	otherBenefit := `[[[19,2,null,null,null,null,null,null,[1],[null,[1825588800,0],0,2,"",null,[["USD",50],["USD",25],"billingAccounts/O"]]]]]`
+	targetHome := setupTestEnv(t)
+	cliDir := filepath.Join(targetHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(cliDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliDir, "antigravity-oauth-token"), []byte(`{"id_token_email":"Target@Example.com"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestCookies(t, filepath.Join(chromeRoot(targetHome), "Default"), now, [][4]string{
+		{".google.com", "SID", "/", "sid-multi"},
+	})
+	var probed []string
+	listMode := "ok"
+	multiMux := http.NewServeMux()
+	multiMux.HandleFunc("/ListAccounts", func(w http.ResponseWriter, r *http.Request) {
+		switch listMode {
+		case "fail":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "empty":
+			fmt.Fprint(w, ")]}'\n"+`["gaia.l.a.r",[]]`)
+		case "high":
+			fmt.Fprint(w, ")]}'\n"+`["gaia.l.a.r",[["a",0,"","","","",0,0,0,1],["a",0,"","","","",0,0,0,0],["a",0,"","","","",0,0,0,0],["a",0,"","","","",0,0,0,0],["a",0,"","","","",0,0,0,0],["a",0,"","","","",0,0,0,0],["a",0,"","","","",0,0,0,0],["a",0,"","","","",0,0,0,0],["a",0,"","","","",0,0,0,0],["a",0,"","nine@example.com","","",0,0,0,1]]]`)
+		default:
+			fmt.Fprint(w, ")]}'\n"+`["gaia.l.a.r",[["a",0,"","zero@example.com","","",0,0,0,1],["a",0,"","one@example.com","","",0,0,0,1],["a",0,"","two@example.com","","",0,0,0,1],["a",0,"","gap@example.com","","",0,0,0,0],["a",0,"","four@example.com","","",0,0,0,1],["a",0,"","target@example.com","","",0,0,0,1]]]`)
+		}
+	})
+	multiMux.HandleFunc("/benefits", func(w http.ResponseWriter, r *http.Request) {
+		acct := r.URL.Query().Get("authuser")
+		probed = append(probed, acct)
+		switch acct {
+		case "0":
+			fmt.Fprint(w, `<script>window.WIZ_global_data = {"SNlM0e":"tok-0","oPEP7c":"zero@example.com"};</script>`)
+		case "1", "2", "4":
+			fmt.Fprintf(w, `<script>window.WIZ_global_data = {"SNlM0e":"tok-%s","oPEP7c":"user%s@example.com"};</script>`, acct, acct)
+		case "3":
+			fmt.Fprint(w, `<html>signed out</html>`)
+		case "5":
+			fmt.Fprint(w, `<script>window.WIZ_global_data = {"SNlM0e":"tok-5","oPEP7c":"target@example.com"};</script>`)
+		case "9":
+			fmt.Fprint(w, `<script>window.WIZ_global_data = {"SNlM0e":"tok-9","oPEP7c":"nine@example.com"};</script>`)
+		default:
+			w.Header().Set("Location", "https://accounts.google.com/")
+			w.WriteHeader(http.StatusFound)
+		}
+	})
+	multiMux.HandleFunc("/_/GoogleDeveloperProfile/data/batchexecute", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("authuser") {
+		case "0":
+			if listMode == "high" {
+				fmt.Fprint(w, envelope(`[[[3,1]]]`))
+			} else {
+				fmt.Fprint(w, envelope(otherBenefit))
+			}
+		case "5":
+			fmt.Fprint(w, envelope(zeroBenefit))
+		case "9":
+			fmt.Fprint(w, envelope(creditBenefit))
+		default:
+			fmt.Fprint(w, envelope(`[[[3,1]]]`))
+		}
+	})
+	multiSrv := httptest.NewServer(multiMux)
+	defer multiSrv.Close()
+	mf := creditFetcher{store: browser.NewStore("default"), client: rewriteClient(multiSrv)}
+	got, _, _, err := mf.fetchAntigravity(t.Context(), now)
+	if err != nil || got == nil || got.Currency != "TRY" || got.Remaining != 0 || got.Granted != 4983.71 {
+		t.Fatalf("expected targeted zero TRY credit, got %+v err=%v", got, err)
+	}
+	if strings.Join(probed, ",") != "5" {
+		t.Fatalf("expected only targeted authuser=5 probe, got %v", probed)
+	}
+
+	// Fallback without ListAccounts skips signed-out gap at idx=3 and still prefers target email at idx=5.
+	probed = nil
+	listMode = "fail"
+	got, _, _, err = mf.fetchAntigravity(t.Context(), now)
+	if err != nil || got == nil || got.Currency != "TRY" || got.Remaining != 0 || got.Granted != 4983.71 {
+		t.Fatalf("expected fallback targeted credit across gap, got %+v err=%v", got, err)
+	}
+	if !slices.Contains(probed, "5") {
+		t.Fatalf("expected fallback to reach authuser=5 past gap, got %v", probed)
+	}
+
+	// Empty ListAccounts HTTP 200 falls back to probing /benefits instead of treating profile as signed out.
+	probed = nil
+	listMode = "empty"
+	got, _, _, err = mf.fetchAntigravity(t.Context(), now)
+	if err != nil || got == nil || got.Granted != 4983.71 || !slices.Contains(probed, "5") {
+		t.Fatalf("expected empty ListAccounts fallback to find authuser=5, got %+v probed=%v err=%v", got, probed, err)
+	}
+
+	// Mismatched Pass 1 email must not return another account's credit before finding targetEmail.
+	mmMux := http.NewServeMux()
+	mmMux.HandleFunc("/ListAccounts", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, ")]}'\n"+`["gaia.l.a.r",[["a",0,"","target@example.com","","",0,0,0,1],["a",0,"","alias@example.com","","",0,0,0,1]]]`)
+	})
+	mmMux.HandleFunc("/benefits", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("authuser") == "0" {
+			fmt.Fprint(w, `<script>window.WIZ_global_data = {"SNlM0e":"tok-0","oPEP7c":"other@example.com"};</script>`)
+			return
+		}
+		fmt.Fprint(w, `<script>window.WIZ_global_data = {"SNlM0e":"tok-1","oPEP7c":"target@example.com"};</script>`)
+	})
+	mmMux.HandleFunc("/_/GoogleDeveloperProfile/data/batchexecute", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("authuser") == "0" {
+			fmt.Fprint(w, envelope(otherBenefit))
+			return
+		}
+		fmt.Fprint(w, envelope(zeroBenefit))
+	})
+	mmSrv := httptest.NewServer(mmMux)
+	defer mmSrv.Close()
+	mmf := creditFetcher{store: browser.NewStore("default"), client: rewriteClient(mmSrv)}
+	got, _, _, err = mmf.fetchAntigravity(t.Context(), now)
+	if err != nil || got == nil || got.Currency != "TRY" || got.Granted != 4983.71 {
+		t.Fatalf("expected mismatched slot 0 not to shadow target on slot 1, got %+v err=%v", got, err)
+	}
+
+	// GEMINI_HOME/antigravity-acp unified token file resolves target email, while symlinks are ignored.
+	acpHome := t.TempDir()
+	acpDir := filepath.Join(acpHome, "antigravity-acp")
+	if err := os.MkdirAll(acpDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(acpDir, "antigravity-oauth-token-unified-session"), []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	realTok := filepath.Join(acpDir, "antigravity-oauth-token-unified")
+	if err := os.WriteFile(realTok, []byte(`{"id_token_email":"target@example.com"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GEMINI_HOME", acpHome)
+	if got := readAntigravityEmail(); got != "target@example.com" {
+		t.Fatalf("expected unified ACP token email, got %q", got)
+	}
+	symTok := filepath.Join(t.TempDir(), "token-link")
+	if err := os.Symlink(realTok, symTok); err == nil && readTokenEmail(symTok) != "" {
+		t.Fatal("expected symlink token path to be ignored")
+	}
+
+	// Without a local Antigravity token, ListAccounts skips gaps and probes authuser >= 8.
+	probed = nil
+	listMode = "high"
+	t.Setenv("GEMINI_HOME", t.TempDir())
+	got, _, _, err = mf.fetchAntigravity(t.Context(), now)
+	if err != nil || got == nil || got.Currency != "TRY" || got.Remaining != 500.25 {
+		t.Fatalf("expected authuser=9 credit without token, got %+v err=%v", got, err)
+	}
+	if !slices.Contains(probed, "9") {
+		t.Fatalf("expected authuser=9 to be probed, got %v", probed)
+	}
 }
 
 func TestCreditsCacheAndAccessDenied(t *testing.T) {
@@ -465,9 +624,44 @@ func TestGrantPace(t *testing.T) {
 	if left, ok := r.CreditPaceRemaining(now); !ok || left != 50 {
 		t.Fatalf("expected midway through grant, got %v %v", left, ok)
 	}
-	r.Provider = Antigravity
-	if _, ok := r.CreditPaceRemaining(now); ok {
-		t.Fatal("Google benefit period is not a monthly grant window")
+	// Annual Google Developer benefits pace over the active monthly anniversary cycle.
+	gNow := time.Date(2026, 12, 22, 22, 49, 38, 0, time.UTC)
+	gr := Report{Provider: Antigravity, Credits: &Credits{Issued: "2026-11-07T10:49:38Z", Expires: "2027-11-07T10:49:38Z"}}
+	if left, ok := gr.CreditPaceRemaining(gNow); !ok || left != 50 {
+		t.Fatalf("expected midway through monthly Google cycle, got %v %v", left, ok)
+	}
+	// Day-31 anniversary clamps to the end of shorter months.
+	clampNow := time.Date(2027, 5, 1, 5, 0, 0, 0, time.UTC)
+	clamped := Report{Provider: Antigravity, Credits: &Credits{Issued: "2026-12-31T00:00:00Z", Expires: "2027-12-31T00:00:00Z"}}
+	if left, ok := clamped.CreditPaceRemaining(clampNow); !ok || left <= 90 {
+		t.Fatalf("expected >90%% left in clamped May cycle, got %v %v", left, ok)
+	}
+	// Date-only expiry without Issued anchors on the exclusive end day so the last day does not wrap.
+	dateOnly := Report{Provider: Antigravity, Credits: &Credits{Expires: "2027-11-20"}}
+	lastDay := time.Date(2027, 11, 20, 12, 0, 0, 0, time.Local)
+	if left, ok := dateOnly.CreditPaceRemaining(lastDay); !ok || left > 2 {
+		t.Fatalf("expected small remaining pace on last valid day, got %v %v", left, ok)
+	}
+	// Atlantic/Azores March 31 stays day 31 when clampedMonth computes lastDay in UTC.
+	if azores, err := time.LoadLocation("Atlantic/Azores"); err == nil {
+		base := time.Date(2030, 1, 31, 12, 0, 0, 0, azores)
+		if got := clampedMonth(base, 2); got.Day() != 31 {
+			t.Fatalf("expected March 31 in Atlantic/Azores, got %v", got)
+		}
+	}
+	// Short Antigravity grants (<= 45d) use [Issued, Expires] directly.
+	short := Report{Provider: Antigravity, Credits: &Credits{Issued: "2028-01-01", Expires: "2028-01-31"}}
+	if left, ok := short.CreditPaceRemaining(now); !ok || left != 50 {
+		t.Fatalf("expected 50%% for short Antigravity grant, got %v %v", left, ok)
+	}
+	// Expired and undated Antigravity grants return false.
+	expired := Report{Provider: Antigravity, Credits: &Credits{Issued: "2025-11-07T10:49:38Z", Expires: "2026-11-07T10:49:38Z"}}
+	if _, ok := expired.CreditPaceRemaining(gNow); ok {
+		t.Fatal("expired grant should have no pace")
+	}
+	undated := Report{Provider: Antigravity, Credits: &Credits{Currency: "USD", Remaining: 10, Granted: 20}}
+	if _, ok := undated.CreditPaceRemaining(gNow); ok {
+		t.Fatal("undated grant should have no pace")
 	}
 }
 

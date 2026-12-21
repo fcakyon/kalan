@@ -99,20 +99,51 @@ func formatCalendarTime(t time.Time) string {
 	return t.In(time.Local).Format(time.DateOnly)
 }
 
-// CreditPaceRemaining uses the lifetime of a dated grant. Google's annual
-// benefit period does not describe the monthly spending window.
+func clampedMonth(base time.Time, deltaMonths int) time.Time {
+	first := time.Date(base.Year(), base.Month()+time.Month(deltaMonths), 1, 0, 0, 0, 0, time.UTC)
+	lastDay := time.Date(first.Year(), first.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	return time.Date(first.Year(), first.Month(), min(base.Day(), lastDay), base.Hour(), base.Minute(), base.Second(), base.Nanosecond(), base.Location())
+}
+
+func monthlyCycle(base, now time.Time) (time.Time, time.Time) {
+	nowInLoc := now.In(base.Location())
+	delta := (nowInLoc.Year()-base.Year())*12 + int(nowInLoc.Month()-base.Month())
+	cand := clampedMonth(base, delta)
+	if now.Before(cand) {
+		return clampedMonth(base, delta-1), cand
+	}
+	return cand, clampedMonth(base, delta+1)
+}
+
+// CreditPaceRemaining uses the lifetime of a dated grant. Google annual
+// benefits pace across the monthly cycle anchored on the grant anniversary.
 func (r Report) CreditPaceRemaining(now time.Time) (float64, bool) {
 	c := r.Credits
-	if c == nil || r.Provider == Antigravity {
+	if c == nil {
 		return 0, false
 	}
-	start, err := date(c.Issued)
-	if err != nil || now.Before(start) {
+	start, startErr := date(c.Issued)
+	end, endErr := c.expiration()
+	if (c.Issued != "" && startErr != nil) || (c.Expires != "" && endErr != nil) {
 		return 0, false
 	}
-	end, err := c.expiration()
-	if err != nil || !now.Before(end) {
-		return 0, false
+	if r.Provider != Antigravity || (startErr == nil && endErr == nil && end.Sub(start) <= 45*24*time.Hour) {
+		if startErr != nil || endErr != nil || now.Before(start) || !now.Before(end) {
+			return 0, false
+		}
+	} else {
+		if (startErr == nil && now.Before(start)) || (endErr == nil && !now.Before(end)) {
+			return 0, false
+		}
+		anchor := start
+		if startErr != nil {
+			if endErr != nil {
+				return 0, false
+			}
+			// Anchor date-only expiry on the exclusive end day so the last valid day does not wrap.
+			anchor = end
+		}
+		start, end = monthlyCycle(anchor, now)
 	}
 	return 100 * float64(end.Sub(now)) / float64(end.Sub(start)), true
 }
