@@ -32,16 +32,3 @@ Kalan reads signed-in browser sessions in read-only mode to fetch subscription A
 Results are cached for 5 minutes per profile (1 minute after transient errors). Pass `--refresh` to read browsers immediately. Balances show their age, and an explicit zero means the provider reported zero. Plan renewals and grant expirations stay separate. Google’s annual expiration doesn’t tell us the next monthly grant date.
 
 On macOS, reading Safari or Chromium browser profiles requires Full Disk Access for the calling terminal or host app, and decrypting Chromium cookies uses the browser's Safe Storage item in Keychain. Kalan only reads cookies and local storage from disposable copies and never rotates, refreshes, logs or saves browser credentials. Access denials are not cached so another caller with permission can read right away.
-
-<details>
-<summary>Profiles, privacy and the Go API</summary>
-
-`kalan --profile work` selects a separate local cache (1-40 lowercase letters, digits, underscores or hyphens) and filters Chromium profiles by directory or display name case-insensitively. The default profile scans all discovered browser profiles. Sign in to the matching account in each provider CLI separately.
-
-If you installed the earlier Chrome extension, you can remove it in `chrome://extensions` and delete the `com.fcakyon.kalan.json` native messaging host file.
-
-Only normalized amounts, currency, dates and cache metadata are written to disk under your user config directory. No cookies, JWTs, session keys or page text are saved.
-
-Go callers can import `github.com/fcakyon/kalan` and call `ReadLimits(ctx, provider)`, `ReadCredits(ctx, profile, provider, time.Now())` and `RefreshCredits(ctx, profile, provider, time.Now())`. JSON reports include reset timestamps when supplied. A missing balance omits `credits`. A failed quota read sets `limitsError`, and a failed credit read sets `creditsError`.
-
-</details>
