@@ -41,7 +41,6 @@ func (s *Store) chromiumDecryptor(ctx context.Context, root browserRoot) (func([
 func lookupLinuxSafeStorageKey(ctx context.Context, app, displayName string) ([]byte, error) {
 	commands := [][]string{
 		{"secret-tool", "lookup", "application", app},
-		{"secret-tool", "lookup", "xdg:schema", "chrome_libsecret_os_crypt_password_v2"},
 		{"kwallet-query", "-r", displayName + " Safe Storage", "kdewallet", "-f", "Chrome Keys"},
 	}
 	for _, args := range commands {

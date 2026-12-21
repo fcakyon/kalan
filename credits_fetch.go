@@ -23,6 +23,7 @@ import (
 const (
 	maxJSONBytes        = 2 << 20
 	maxHTMLBytes        = 4 << 20
+	maxUnixTimestamp    = 253402300799 // 9999-12-31T23:59:59Z
 	openaiStorageOrigin = "https://platform.openai.com"
 	openaiAPI           = "https://api.openai.com"
 	chatgptBase         = "https://chatgpt.com"
@@ -77,7 +78,7 @@ func summarizeGrants(items []grantItem, now time.Time) *Credits {
 		soonTime  time.Time
 	)
 	for _, item := range items {
-		if !currencyCode.MatchString(item.currency) || item.granted <= 0 {
+		if !currencyCode.MatchString(item.currency) || !finite(item.granted) || item.granted <= 0 {
 			continue
 		}
 		var end time.Time
@@ -106,23 +107,27 @@ func summarizeGrants(items []grantItem, now time.Time) *Credits {
 		} else if item.issued != issued {
 			sameIssue = false
 		}
-		remCents += math.Round(item.remaining * 100)
-		grCents += math.Round(item.granted * 100)
+		remCents += item.remaining * 100
+		grCents += item.granted * 100
 		if !end.IsZero() && (soonest == "" || end.Before(soonTime)) {
 			soonest = item.expires
 			soonTime = end
 		}
 	}
 	if !hasAvail {
-		if !hasLatest {
+		if !hasLatest || math.Round(latest.granted*100) <= 0 {
 			return nil
 		}
-		return &Credits{Currency: latest.currency, Remaining: 0, Granted: latest.granted, Issued: latest.issued, Expires: latest.expires, CheckedAt: now.UTC()}
+		return &Credits{Currency: latest.currency, Remaining: 0, Granted: math.Round(latest.granted*100) / 100, Issued: latest.issued, Expires: latest.expires, CheckedAt: now.UTC()}
+	}
+	roundedGranted := math.Round(grCents)
+	if roundedGranted <= 0 {
+		return nil
 	}
 	res := &Credits{
 		Currency:  currency,
-		Remaining: remCents / 100,
-		Granted:   grCents / 100,
+		Remaining: math.Round(remCents) / 100,
+		Granted:   roundedGranted / 100,
 		Expires:   soonest,
 		CheckedAt: now.UTC(),
 	}
@@ -132,7 +137,7 @@ func summarizeGrants(items []grantItem, now time.Time) *Credits {
 	return res
 }
 
-func (f creditFetcher) fetch(ctx context.Context, provider Provider, now time.Time) (*Credits, string, error) {
+func (f creditFetcher) fetch(ctx context.Context, provider Provider, now time.Time) (*Credits, string, bool, error) {
 	switch provider {
 	case Codex:
 		return f.fetchCodex(ctx, now)
@@ -141,7 +146,7 @@ func (f creditFetcher) fetch(ctx context.Context, provider Provider, now time.Ti
 	case Antigravity:
 		return f.fetchAntigravity(ctx, now)
 	default:
-		return nil, "", errors.New("unknown provider")
+		return nil, "", false, errors.New("unknown provider")
 	}
 }
 
@@ -149,13 +154,14 @@ func fetchWithRenewal(
 	ctx context.Context,
 	now time.Time,
 	grantsFn func(context.Context, time.Time) (*Credits, error),
-	renewalFn func(context.Context, time.Time) string,
-) (*Credits, string, error) {
+	renewalFn func(context.Context, time.Time) (string, bool),
+) (*Credits, string, bool, error) {
 	var (
-		credits  *Credits
-		creditEr error
-		renewal  string
-		wg       sync.WaitGroup
+		credits   *Credits
+		creditEr  error
+		renewal   string
+		renewalOK bool
+		wg        sync.WaitGroup
 	)
 	wg.Add(2)
 	go func() {
@@ -166,10 +172,10 @@ func fetchWithRenewal(
 		defer wg.Done()
 		rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		renewal = renewalFn(rCtx, now)
+		renewal, renewalOK = renewalFn(rCtx, now)
 	}()
 	wg.Wait()
-	return credits, renewal, creditEr
+	return credits, renewal, renewalOK, creditEr
 }
 
 func (f creditFetcher) doRequest(req *http.Request, limit int64) (int, []byte, error) {
@@ -203,9 +209,12 @@ func (f creditFetcher) doGET(ctx context.Context, rawURL, cookieHeader, accept s
 	return f.doRequest(req, limit)
 }
 
-func sessionOutcome(service, signInURL string, signedIn, rejected bool, accessErr error) error {
+func sessionOutcome(ctx context.Context, service, signInURL string, signedIn, rejected bool, accessErr error) error {
 	if signedIn {
 		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if accessErr != nil {
 		return accessErr
@@ -226,19 +235,22 @@ func headerHasCookie(header, name string) bool {
 	return false
 }
 
-func (f creditFetcher) fetchCodex(ctx context.Context, now time.Time) (*Credits, string, error) {
+func (f creditFetcher) fetchCodex(ctx context.Context, now time.Time) (*Credits, string, bool, error) {
 	return fetchWithRenewal(ctx, now, f.fetchOpenAIGrants, f.fetchOpenAIRenewal)
 }
 
 func (f creditFetcher) fetchOpenAIGrants(ctx context.Context, now time.Time) (*Credits, error) {
 	entries, accessErr := f.store.LocalStorage(ctx, openaiStorageOrigin, "oai-auth:onboard")
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	seen := make(map[string]bool)
 	var signedIn, rejected bool
 	for _, entry := range entries {
 		var auth struct {
 			AccessToken string `json:"accessToken"`
 		}
-		if json.Unmarshal([]byte(entry.Value), &auth) != nil || auth.AccessToken == "" || seen[auth.AccessToken] {
+		if json.Unmarshal([]byte(entry.Value), &auth) != nil || !safeHeaderToken(auth.AccessToken) || seen[auth.AccessToken] {
 			continue
 		}
 		seen[auth.AccessToken] = true
@@ -250,7 +262,7 @@ func (f creditFetcher) fetchOpenAIGrants(ctx context.Context, now time.Time) (*C
 		if err != nil {
 			return nil, err
 		}
-		if status == http.StatusUnauthorized {
+		if status == http.StatusUnauthorized || status == http.StatusForbidden {
 			rejected = true
 			continue
 		}
@@ -267,7 +279,7 @@ func (f creditFetcher) fetchOpenAIGrants(ctx context.Context, now time.Time) (*C
 			return credits, nil
 		}
 	}
-	return nil, sessionOutcome("OpenAI platform", "platform.openai.com", signedIn, rejected, accessErr)
+	return nil, sessionOutcome(ctx, "OpenAI platform", "platform.openai.com", signedIn, rejected, accessErr)
 }
 
 func jwtExpiry(token string) (int64, bool) {
@@ -282,7 +294,7 @@ func jwtExpiry(token string) (int64, bool) {
 	var payload struct {
 		Exp *float64 `json:"exp"`
 	}
-	if json.Unmarshal(raw, &payload) != nil || payload.Exp == nil || !finite(*payload.Exp) {
+	if json.Unmarshal(raw, &payload) != nil || payload.Exp == nil || !validUnixFloat(*payload.Exp) {
 		return 0, false
 	}
 	return int64(*payload.Exp), true
@@ -298,9 +310,12 @@ func (f creditFetcher) exchangeOpenAISession(ctx context.Context, accessToken st
 	req.Header.Set("Accept", "application/json")
 	status, body, err := f.doRequest(req, maxJSONBytes)
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", 0, ctx.Err()
+		}
 		return "", 0, errors.New("OpenAI session exchange failed")
 	}
-	if status == http.StatusUnauthorized {
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		return "", status, nil
 	}
 	if status != http.StatusOK {
@@ -313,7 +328,7 @@ func (f creditFetcher) exchangeOpenAISession(ctx context.Context, accessToken st
 			} `json:"session"`
 		} `json:"user"`
 	}
-	if json.Unmarshal(body, &reply) != nil || reply.User.Session.SensitiveID == "" {
+	if json.Unmarshal(body, &reply) != nil || !safeHeaderToken(reply.User.Session.SensitiveID) {
 		return "", status, errors.New("OpenAI session response invalid")
 	}
 	return reply.User.Session.SensitiveID, status, nil
@@ -324,6 +339,9 @@ func (f creditFetcher) readOpenAIGrants(ctx context.Context, sessionKey string, 
 		"Authorization": "Bearer " + sessionKey,
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
 		return nil, 0, errors.New("OpenAI credit grants request failed")
 	}
 	if status == http.StatusUnauthorized {
@@ -359,21 +377,23 @@ func (f creditFetcher) readOpenAIGrants(ctx context.Context, sessionKey string, 
 		if g.GrantAmount == nil || !finite(*g.GrantAmount) || *g.GrantAmount <= 0 {
 			continue
 		}
-		if g.EffectiveAt != nil && finite(*g.EffectiveAt) && *g.EffectiveAt > nowSec {
+		if g.EffectiveAt != nil && validUnixFloat(*g.EffectiveAt) && *g.EffectiveAt > nowSec {
 			continue
 		}
-		if g.ExpiresAt != nil && finite(*g.ExpiresAt) && *g.ExpiresAt > 0 && *g.ExpiresAt <= nowSec {
-			continue
+		if g.ExpiresAt != nil && *g.ExpiresAt > 0 {
+			if !validUnixFloat(*g.ExpiresAt) || *g.ExpiresAt <= nowSec {
+				continue
+			}
 		}
 		used := 0.0
 		if g.UsedAmount != nil && finite(*g.UsedAmount) {
 			used = max(0, min(*g.UsedAmount, *g.GrantAmount))
 		}
 		var issued, expires string
-		if g.EffectiveAt != nil && finite(*g.EffectiveAt) && *g.EffectiveAt > 0 {
+		if g.EffectiveAt != nil && validUnixFloat(*g.EffectiveAt) {
 			issued = time.Unix(int64(*g.EffectiveAt), 0).UTC().Format(time.RFC3339)
 		}
-		if g.ExpiresAt != nil && finite(*g.ExpiresAt) && *g.ExpiresAt > 0 {
+		if g.ExpiresAt != nil && validUnixFloat(*g.ExpiresAt) {
 			expires = time.Unix(int64(*g.ExpiresAt), 0).UTC().Format(time.RFC3339)
 		}
 		items = append(items, grantItem{
@@ -387,9 +407,10 @@ func (f creditFetcher) readOpenAIGrants(ctx context.Context, sessionKey string, 
 	return items, status, nil
 }
 
-func (f creditFetcher) fetchOpenAIRenewal(ctx context.Context, now time.Time) string {
-	profiles, _ := f.store.CookieProfiles(ctx, []string{"chatgpt.com", "openai.com"}, nil)
+func (f creditFetcher) fetchOpenAIRenewal(ctx context.Context, now time.Time) (string, bool) {
+	profiles, _ := f.store.CookieProfiles(ctx, []string{"chatgpt.com"}, nil)
 	subURL := chatgptBase + "/backend-api/subscriptions"
+	var sawAuth, sawError bool
 	for _, p := range profiles {
 		cookieHeader := browser.Header(p.Cookies, subURL, now)
 		if cookieHeader == "" {
@@ -398,33 +419,46 @@ func (f creditFetcher) fetchOpenAIRenewal(ctx context.Context, now time.Time) st
 		status, body, err := f.doGET(ctx, subURL, cookieHeader, "application/json", maxJSONBytes, map[string]string{
 			"Accept-Language": "en-US,en;q=0.9",
 		})
-		if err != nil {
+		if err != nil || status == http.StatusTooManyRequests || status >= 500 {
+			sawError = true
 			continue
 		}
 		if status == http.StatusUnauthorized {
 			status, body, err = f.retryChatGPTSession(ctx, p.Cookies, subURL, now)
-			if err != nil {
+			if err != nil || status == http.StatusTooManyRequests || status >= 500 {
+				sawError = true
 				continue
 			}
 		}
 		if status == http.StatusOK {
-			if day := parseOpenAIRenewal(body, now); day != "" {
-				return day
+			if day, ok := parseOpenAIRenewal(body, now); ok {
+				if day != "" {
+					return day, true
+				}
+				sawAuth = true
+			} else {
+				sawError = true
 			}
 		}
 	}
-	return ""
+	return "", sawAuth && !sawError && ctx.Err() == nil
 }
 
 func (f creditFetcher) retryChatGPTSession(ctx context.Context, cookies []browser.Cookie, subURL string, now time.Time) (int, []byte, error) {
 	sessionURL := chatgptBase + "/api/auth/session"
 	sessHeader := browser.Header(cookies, sessionURL, now)
 	if sessHeader == "" {
-		return 0, nil, errors.New("missing session cookies")
+		return http.StatusUnauthorized, nil, nil
 	}
 	sStatus, sBody, err := f.doGET(ctx, sessionURL, sessHeader, "application/json", maxJSONBytes, nil)
-	if err != nil || sStatus != http.StatusOK {
-		return 0, nil, errors.New("session request failed")
+	if err != nil {
+		return 0, nil, err
+	}
+	if sStatus == http.StatusUnauthorized || sStatus == http.StatusForbidden {
+		return sStatus, nil, nil
+	}
+	if sStatus != http.StatusOK {
+		return sStatus, nil, errors.New("session request failed")
 	}
 	var sess struct {
 		AccessToken string `json:"accessToken"`
@@ -432,8 +466,11 @@ func (f creditFetcher) retryChatGPTSession(ctx context.Context, cookies []browse
 			ID string `json:"id"`
 		} `json:"account"`
 	}
-	if json.Unmarshal(sBody, &sess) != nil || !safeHeaderToken(sess.AccessToken) || !orgUUIDPattern.MatchString(sess.Account.ID) {
+	if json.Unmarshal(sBody, &sess) != nil {
 		return 0, nil, errors.New("invalid session payload")
+	}
+	if !safeHeaderToken(sess.AccessToken) || !orgUUIDPattern.MatchString(sess.Account.ID) {
+		return http.StatusUnauthorized, nil, nil
 	}
 	retryURL := subURL + "?account_id=" + url.QueryEscape(sess.Account.ID)
 	return f.doGET(ctx, retryURL, browser.Header(cookies, retryURL, now), "application/json", maxJSONBytes, map[string]string{
@@ -443,32 +480,38 @@ func (f creditFetcher) retryChatGPTSession(ctx context.Context, cookies []browse
 	})
 }
 
-func parseOpenAIRenewal(body []byte, now time.Time) string {
+func parseOpenAIRenewal(body []byte, now time.Time) (string, bool) {
 	var raw map[string]any
 	if json.Unmarshal(body, &raw) != nil {
-		return ""
+		return "", false
 	}
 	willRenew, ok := raw["will_renew"].(bool)
 	if !ok {
 		willRenew, ok = raw["willRenew"].(bool)
 	}
-	if !ok || !willRenew {
-		return ""
+	if !ok {
+		return "", false
+	}
+	if !willRenew {
+		return "", true
 	}
 	activeUntil, _ := raw["active_until"].(string)
 	if activeUntil == "" {
 		activeUntil, _ = raw["activeUntil"].(string)
 	}
-	return futureDateOnly(activeUntil, now)
+	return futureDateOnly(activeUntil, now), true
 }
 
-func (f creditFetcher) fetchClaude(ctx context.Context, now time.Time) (*Credits, string, error) {
+func (f creditFetcher) fetchClaude(ctx context.Context, now time.Time) (*Credits, string, bool, error) {
 	profiles, accessErr := f.store.CookieProfiles(ctx, []string{"platform.claude.com", "claude.com", "claude.ai"}, []string{"sessionKey"})
+	if ctx.Err() != nil {
+		return nil, "", false, ctx.Err()
+	}
 	return fetchWithRenewal(ctx, now,
 		func(c context.Context, at time.Time) (*Credits, error) {
 			return f.fetchClaudeGrants(c, profiles, accessErr, at)
 		},
-		func(c context.Context, at time.Time) string {
+		func(c context.Context, at time.Time) (string, bool) {
 			return f.fetchClaudeRenewal(c, profiles, at)
 		},
 	)
@@ -484,6 +527,9 @@ func (f creditFetcher) fetchClaudeGrants(ctx context.Context, profiles []browser
 		}
 		status, body, err := f.doGET(ctx, orgsURL, cookieHeader, "application/json", maxJSONBytes, nil)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, errors.New("Claude Console request failed")
 		}
 		if status == http.StatusUnauthorized || status == http.StatusForbidden {
@@ -500,7 +546,6 @@ func (f creditFetcher) fetchClaudeGrants(ctx context.Context, profiles []browser
 		if json.Unmarshal(body, &orgs) != nil {
 			return nil, errors.New("Claude Console organizations response invalid")
 		}
-		signedIn = true
 		for _, org := range orgs {
 			if !slices.Contains(org.Capabilities, "api") || !orgUUIDPattern.MatchString(org.UUID) {
 				continue
@@ -508,12 +553,16 @@ func (f creditFetcher) fetchClaudeGrants(ctx context.Context, profiles []browser
 			creditsURL := fmt.Sprintf("%s/api/organizations/%s/prepaid/credits", claudePlatformBase, org.UUID)
 			cStatus, cBody, err := f.doGET(ctx, creditsURL, browser.Header(p.Cookies, creditsURL, now), "application/json", maxJSONBytes, nil)
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				return nil, errors.New("Claude Console credits request failed")
 			}
 			if cStatus == http.StatusUnauthorized {
 				rejected = true
 				break
 			}
+			signedIn = true
 			if cStatus == http.StatusForbidden {
 				continue
 			}
@@ -529,7 +578,7 @@ func (f creditFetcher) fetchClaudeGrants(ctx context.Context, profiles []browser
 			}
 		}
 	}
-	return nil, sessionOutcome("Claude Console", "platform.claude.com", signedIn, rejected, accessErr)
+	return nil, sessionOutcome(ctx, "Claude Console", "platform.claude.com", signedIn, rejected, accessErr)
 }
 
 func parseClaudeCredits(body []byte, now time.Time) ([]grantItem, error) {
@@ -583,11 +632,14 @@ func parseClaudeCredits(body []byte, now time.Time) ([]grantItem, error) {
 		}
 		var expires string
 		if t.ExpiresAt != "" {
-			if parsed, err := time.Parse(time.RFC3339, t.ExpiresAt); err == nil {
-				if !parsed.After(now) {
-					continue
-				}
-				expires = parsed.UTC().Format(time.RFC3339)
+			end, err := (Credits{Expires: t.ExpiresAt}).expiration()
+			if err != nil || !now.Before(end) {
+				continue
+			}
+			if len(t.ExpiresAt) == len(time.DateOnly) {
+				expires = t.ExpiresAt
+			} else {
+				expires = end.UTC().Format(time.RFC3339)
 			}
 		}
 		var issued string
@@ -607,15 +659,20 @@ func parseClaudeCredits(body []byte, now time.Time) ([]grantItem, error) {
 	return items, nil
 }
 
-func (f creditFetcher) fetchClaudeRenewal(ctx context.Context, profiles []browser.CookieProfile, now time.Time) string {
+func (f creditFetcher) fetchClaudeRenewal(ctx context.Context, profiles []browser.CookieProfile, now time.Time) (string, bool) {
 	accountURL := claudeWebBase + "/api/account"
+	var sawAuth, sawError bool
 	for _, p := range profiles {
 		cookieHeader := browser.Header(p.Cookies, accountURL, now)
 		if !headerHasCookie(cookieHeader, "sessionKey") {
 			continue
 		}
 		status, body, err := f.doGET(ctx, accountURL, cookieHeader, "application/json", maxJSONBytes, nil)
-		if err != nil || status != http.StatusOK {
+		if err != nil || status == http.StatusTooManyRequests || status >= 500 {
+			sawError = true
+			continue
+		}
+		if status != http.StatusOK {
 			continue
 		}
 		var account struct {
@@ -627,6 +684,7 @@ func (f creditFetcher) fetchClaudeRenewal(ctx context.Context, profiles []browse
 			} `json:"memberships"`
 		}
 		if json.Unmarshal(body, &account) != nil {
+			sawError = true
 			continue
 		}
 		var chatOrgs, otherOrgs []string
@@ -643,18 +701,27 @@ func (f creditFetcher) fetchClaudeRenewal(ctx context.Context, profiles []browse
 		for _, orgID := range append(chatOrgs, otherOrgs...) {
 			subURL := fmt.Sprintf("%s/api/organizations/%s/subscription_details", claudeWebBase, orgID)
 			sStatus, sBody, err := f.doGET(ctx, subURL, browser.Header(p.Cookies, subURL, now), "application/json", maxJSONBytes, nil)
-			if err != nil || sStatus != http.StatusOK {
+			if err != nil || sStatus == http.StatusTooManyRequests || sStatus >= 500 {
+				sawError = true
 				continue
 			}
-			if day := parseClaudeRenewal(sBody, now); day != "" {
-				return day
+			if sStatus != http.StatusOK {
+				continue
+			}
+			if day, ok := parseClaudeRenewal(sBody, now); ok {
+				if day != "" {
+					return day, true
+				}
+				sawAuth = true
+			} else {
+				sawError = true
 			}
 		}
 	}
-	return ""
+	return "", sawAuth && !sawError && ctx.Err() == nil
 }
 
-func parseClaudeRenewal(body []byte, now time.Time) string {
+func parseClaudeRenewal(body []byte, now time.Time) (string, bool) {
 	var raw struct {
 		Status           string  `json:"status"`
 		NextChargeAt     *string `json:"next_charge_at"`
@@ -662,27 +729,30 @@ func parseClaudeRenewal(body []byte, now time.Time) string {
 		PlanEndingAt     *string `json:"plan_ending_at"`
 		PlanEndingBefore *string `json:"plan_ending_before"`
 	}
-	if json.Unmarshal(body, &raw) != nil {
-		return ""
+	if json.Unmarshal(body, &raw) != nil || raw.Status == "" {
+		return "", false
 	}
 	if raw.Status != "active" && raw.Status != "trialing" {
-		return ""
+		return "", true
 	}
 	if (raw.PlanEndingAt != nil && *raw.PlanEndingAt != "") || (raw.PlanEndingBefore != nil && *raw.PlanEndingBefore != "") {
-		return ""
+		return "", true
 	}
 	for _, ptr := range []*string{raw.NextChargeAt, raw.NextChargeDate} {
 		if ptr != nil && *ptr != "" {
 			if day := futureDateOnly(*ptr, now); day != "" {
-				return day
+				return day, true
 			}
 		}
 	}
-	return ""
+	return "", true
 }
 
-func (f creditFetcher) fetchAntigravity(ctx context.Context, now time.Time) (*Credits, string, error) {
+func (f creditFetcher) fetchAntigravity(ctx context.Context, now time.Time) (*Credits, string, bool, error) {
 	profiles, accessErr := f.store.CookieProfiles(ctx, []string{"me.developers.google.com", "google.com"}, nil)
+	if ctx.Err() != nil {
+		return nil, "", false, ctx.Err()
+	}
 	var signedIn, rejected, unapplied bool
 	for _, p := range profiles {
 		emails := make(map[string]bool)
@@ -695,13 +765,16 @@ func (f creditFetcher) fetchAntigravity(ctx context.Context, now time.Time) (*Cr
 			}
 			status, pageBody, err := f.doGET(ctx, pageURL, pageCookies, "text/html", maxHTMLBytes, nil)
 			if err != nil {
-				return nil, "", errors.New("Google Developer Program request failed")
+				if ctx.Err() != nil {
+					return nil, "", false, ctx.Err()
+				}
+				return nil, "", false, errors.New("Google Developer Program request failed")
 			}
 			if isGoogleDenied(status) {
 				break
 			}
 			if status != http.StatusOK {
-				return nil, "", statusError("Google Developer Program", status)
+				return nil, "", false, statusError("Google Developer Program", status)
 			}
 			token := wizValue(pageBody, wizTokenPattern)
 			email := wizValue(pageBody, wizEmailPattern)
@@ -716,7 +789,7 @@ func (f creditFetcher) fetchAntigravity(ctx context.Context, now time.Time) (*Cr
 			}
 			rReq, err := http.NewRequestWithContext(ctx, http.MethodPost, rpcURL, strings.NewReader(form.Encode()))
 			if err != nil {
-				return nil, "", err
+				return nil, "", false, err
 			}
 			rReq.Header.Set("Cookie", browser.Header(p.Cookies, rpcURL, now))
 			rReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -724,13 +797,16 @@ func (f creditFetcher) fetchAntigravity(ctx context.Context, now time.Time) (*Cr
 			rReq.Header.Set("Referer", googleBase+"/benefits")
 			rStatus, rBody, err := f.doRequest(rReq, maxJSONBytes)
 			if err != nil {
-				return nil, "", errors.New("Google Developer Program request failed")
+				if ctx.Err() != nil {
+					return nil, "", false, ctx.Err()
+				}
+				return nil, "", false, errors.New("Google Developer Program request failed")
 			}
 			if isGoogleDenied(rStatus) {
 				break
 			}
 			if rStatus != http.StatusOK {
-				return nil, "", statusError("Google Developer Program", rStatus)
+				return nil, "", false, statusError("Google Developer Program", rStatus)
 			}
 			emails[email] = true
 			profileSignedIn = true
@@ -738,14 +814,13 @@ func (f creditFetcher) fetchAntigravity(ctx context.Context, now time.Time) (*Cr
 
 			credits, wasUnapplied, err := parseGoogleDeveloperCredits(rBody, now)
 			if err != nil {
-				return nil, "", err
+				return nil, "", false, err
+			}
+			if credits != nil {
+				return credits, "", false, nil
 			}
 			if wasUnapplied {
 				unapplied = true
-				continue
-			}
-			if credits != nil {
-				return credits, "", nil
 			}
 		}
 		if !profileSignedIn {
@@ -753,9 +828,9 @@ func (f creditFetcher) fetchAntigravity(ctx context.Context, now time.Time) (*Cr
 		}
 	}
 	if unapplied {
-		return nil, "", errors.New("Google Developer credit is not applied to a billing account")
+		return nil, "", false, errors.New("Google Developer credit is not applied to a billing account")
 	}
-	return nil, "", sessionOutcome("Google Developer Program", "me.developers.google.com/benefits", signedIn, rejected, accessErr)
+	return nil, "", false, sessionOutcome(ctx, "Google Developer Program", "me.developers.google.com/benefits", signedIn, rejected, accessErr)
 }
 
 func isGoogleDenied(status int) bool {
@@ -825,6 +900,7 @@ func parseGoogleDeveloperCredits(body []byte, now time.Time) (*Credits, bool, er
 	if !ok {
 		return nil, false, errors.New("Google Developer Program benefits invalid")
 	}
+	unapplied := false
 	for _, rawBenefit := range benefits {
 		benefit, ok := rawBenefit.([]any)
 		if !ok || len(benefit) == 0 {
@@ -840,15 +916,26 @@ func parseGoogleDeveloperCredits(body []byte, now time.Time) (*Credits, bool, er
 		if !ok {
 			return nil, false, errors.New("Google Developer Program benefit offer invalid")
 		}
+		var expTime time.Time
+		if len(offer) > 1 {
+			if sec, ok := parseGoogleSeconds(offer[1]); ok {
+				expTime = time.Unix(sec, 0).UTC()
+				if !expTime.After(now) {
+					continue
+				}
+			}
+		}
 		if len(offer) <= 6 || offer[6] == nil {
-			return nil, true, nil
+			unapplied = true
+			continue
 		}
 		billing, ok := offer[6].([]any)
 		if !ok {
 			return nil, false, errors.New("Google Developer Program billing invalid")
 		}
 		if len(billing) < 2 || billing[1] == nil {
-			return nil, true, nil
+			unapplied = true
+			continue
 		}
 		grantCurr, grantAmt, err := parseGoogleMoney(billing[0])
 		if err != nil || grantAmt <= 0 {
@@ -859,14 +946,12 @@ func parseGoogleDeveloperCredits(body []byte, now time.Time) (*Credits, bool, er
 			return nil, false, errors.New("Google Developer Program balance invalid")
 		}
 		var expires, issued string
-		if len(offer) > 1 {
-			if sec, ok := parseGoogleSeconds(offer[1]); ok {
-				expires = time.Unix(sec, 0).In(time.Local).Format(time.DateOnly)
-			}
+		if !expTime.IsZero() {
+			expires = expTime.Format(time.RFC3339)
 		}
 		if len(offer) > 16 {
 			if sec, ok := parseGoogleSeconds(offer[16]); ok {
-				issued = time.Unix(sec, 0).In(time.Local).Format(time.DateOnly)
+				issued = time.Unix(sec, 0).UTC().Format(time.RFC3339)
 			}
 		}
 		item := grantItem{
@@ -880,7 +965,7 @@ func parseGoogleDeveloperCredits(body []byte, now time.Time) (*Credits, bool, er
 			return credits, false, nil
 		}
 	}
-	return nil, false, nil
+	return nil, unapplied, nil
 }
 
 func parseGoogleMoney(raw any) (string, float64, error) {
@@ -919,10 +1004,14 @@ func parseGoogleSeconds(raw any) (int64, bool) {
 		return 0, false
 	}
 	n, ok := arr[0].(float64)
-	if !ok || !finite(n) || math.Trunc(n) != n || n <= 0 {
+	if !ok || !validUnixFloat(n) || math.Trunc(n) != n {
 		return 0, false
 	}
 	return int64(n), true
+}
+
+func validUnixFloat(v float64) bool {
+	return finite(v) && v > 0 && v <= maxUnixTimestamp
 }
 
 func futureDateOnly(raw string, now time.Time) string {
@@ -939,7 +1028,7 @@ func futureDateOnly(raw string, now time.Time) string {
 	if !t.After(now) {
 		return ""
 	}
-	return t.In(time.Local).Format(time.DateOnly)
+	return formatCalendarTime(t)
 }
 
 func statusError(service string, status int) error {

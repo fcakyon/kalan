@@ -84,7 +84,7 @@ func (s *Store) readChromiumCookieProfiles(
 			continue
 		}
 		merged := make(map[cookieIdentity]Cookie)
-		// Network/Cookies takes precedence over the legacy Cookies store.
+		// Later expiry wins when both Network/Cookies and legacy Cookies hold the same cookie.
 		for _, rel := range []string{filepath.Join("Network", "Cookies"), "Cookies"} {
 			dbPath := filepath.Join(root.Dir, dir, rel)
 			cookies, err := readChromiumCookies(dbPath, domains, required, now, decrypt)
@@ -285,6 +285,10 @@ func readGeckoCookies(dbPath, profileDir string, domains []string, now time.Time
 		return nil, err
 	}
 
+	var userVersion int
+	_ = db.QueryRow(`PRAGMA user_version`).Scan(&userVersion)
+	expiryIsMillis := userVersion >= 16
+
 	hasOriginAttrs := false
 	infoRows, err := db.Query(`PRAGMA table_info(moz_cookies)`)
 	if err != nil {
@@ -338,7 +342,11 @@ func readGeckoCookies(dbPath, profileDir string, domains []string, now time.Time
 		seen[geckoKey{host, name, path, originAttrs}] = true
 		var exp time.Time
 		if expiry > 0 {
-			exp = time.Unix(expiry, 0).UTC()
+			if expiryIsMillis {
+				exp = time.UnixMilli(expiry).UTC()
+			} else {
+				exp = time.Unix(expiry, 0).UTC()
+			}
 			if !exp.After(now) {
 				continue
 			}
@@ -540,9 +548,6 @@ func readGeckoLSValue(dbPath, key string) (string, bool, error) {
 		if s, ok := decodeUTF16LE(raw); ok {
 			return s, true, nil
 		}
-	}
-	if conversionType == 1 {
-		return decodeLatin1(raw), true, nil
 	}
 	return string(raw), true, nil
 }

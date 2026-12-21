@@ -10,7 +10,7 @@ func decompressSnappy(src []byte, maxLen int) ([]byte, bool) {
 	if !ok || expected > uint32(maxLen) {
 		return nil, false
 	}
-	out := make([]byte, 0, int(expected))
+	out := make([]byte, 0, min(int(expected), max(len(src)*8, 4096)))
 	for idx < len(src) {
 		tag := src[idx]
 		idx++

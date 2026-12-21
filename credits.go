@@ -77,13 +77,21 @@ func (c Credits) expiration() (time.Time, error) {
 
 // DisplayExpiry formats a credit expiration timestamp as a calendar date.
 func (c Credits) DisplayExpiry() string {
-	if len(c.Expires) == len(time.DateOnly) {
-		return c.Expires
+	return formatCalendarDate(c.Expires)
+}
+
+func formatCalendarDate(raw string) string {
+	if len(raw) == len(time.DateOnly) {
+		return raw
 	}
-	t, err := time.Parse(time.RFC3339, c.Expires)
+	t, err := time.Parse(time.RFC3339, raw)
 	if err != nil {
-		return c.Expires
+		return raw
 	}
+	return formatCalendarTime(t)
+}
+
+func formatCalendarTime(t time.Time) string {
 	u := t.UTC()
 	if u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 {
 		return u.Format(time.DateOnly)
@@ -125,7 +133,7 @@ func readCreditsWith(
 	provider Provider,
 	now time.Time,
 	force bool,
-	fetch func(context.Context, Provider, time.Time) (*Credits, string, error),
+	fetch func(context.Context, Provider, time.Time) (*Credits, string, bool, error),
 ) (*Credits, string, error) {
 	dir, err := creditDir(profile, provider)
 	if err != nil {
@@ -186,10 +194,10 @@ func readCreditsWith(
 	if err := ctx.Err(); err != nil {
 		return grant, renewal, err
 	}
-	newGrant, newRenewal, fetchErr := fetch(ctx, provider, now)
+	newGrant, newRenewal, renewalOK, fetchErr := fetch(ctx, provider, now)
 	if fetchErr != nil {
-		// Never persist OS privacy/keychain denials so a caller with access can succeed immediately.
-		if !errors.Is(fetchErr, browser.ErrAccessDenied) {
+		// Never persist OS privacy/keychain denials or cancellations so the next run retries immediately.
+		if ctx.Err() == nil && !errors.Is(fetchErr, browser.ErrAccessDenied) && !errors.Is(fetchErr, context.Canceled) && !errors.Is(fetchErr, context.DeadlineExceeded) {
 			_ = writeJSON(dir, "meta.json", syncMeta{CheckedAt: now.UTC(), OK: false, Error: fetchErr.Error()})
 		}
 		return grant, renewal, fetchErr
@@ -201,11 +209,17 @@ func readCreditsWith(
 	} else if err := os.Remove(filepath.Join(dir, "grant.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, renewal, err
 	}
-	if newRenewal != "" {
-		if err := writeJSON(dir, "renewal.json", newRenewal); err != nil {
-			return newGrant, newRenewal, err
+	if renewalOK {
+		if newRenewal != "" {
+			if err := writeJSON(dir, "renewal.json", newRenewal); err != nil {
+				return newGrant, newRenewal, err
+			}
+			renewal = newRenewal
+		} else if err := os.Remove(filepath.Join(dir, "renewal.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return newGrant, "", err
+		} else {
+			renewal = ""
 		}
-		renewal = newRenewal
 	}
 	_ = writeJSON(dir, "meta.json", syncMeta{CheckedAt: now.UTC(), OK: true})
 	return newGrant, renewal, nil

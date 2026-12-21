@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -68,7 +69,7 @@ func readLevelDBLocalStorageValue(dir, origin, targetKey string) (string, bool, 
 			names = append(names, e.Name())
 		}
 	}
-	files := liveLevelDBFiles(dir, names)
+	files, permErr := liveLevelDBFiles(dir, names)
 	sort.Strings(files)
 
 	normOrigin := strings.TrimSuffix(strings.TrimSpace(origin), "/")
@@ -92,7 +93,6 @@ func readLevelDBLocalStorageValue(dir, origin, targetKey string) (string, bool, 
 		}
 	}
 
-	var permErr error
 	for _, name := range files {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
@@ -127,7 +127,7 @@ type manifestState struct {
 	deleted    map[struct{ level, number uint64 }]bool
 }
 
-func liveLevelDBFiles(dir string, names []string) []string {
+func liveLevelDBFiles(dir string, names []string) ([]string, error) {
 	var candidates []string
 	hasCurrent := false
 	for _, name := range names {
@@ -140,19 +140,28 @@ func liveLevelDBFiles(dir string, names []string) []string {
 		}
 	}
 	if !hasCurrent {
-		return candidates
+		return candidates, nil
 	}
 	currentBytes, err := os.ReadFile(filepath.Join(dir, "CURRENT"))
-	if err != nil || !bytes.HasSuffix(currentBytes, []byte("\n")) {
-		return nil
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return nil, os.ErrPermission
+		}
+		return nil, nil
+	}
+	if !bytes.HasSuffix(currentBytes, []byte("\n")) {
+		return nil, nil
 	}
 	manifestName := strings.TrimSuffix(string(currentBytes), "\n")
 	if !strings.HasPrefix(manifestName, "MANIFEST-") {
-		return nil
+		return nil, nil
 	}
 	manifestData, err := os.ReadFile(filepath.Join(dir, manifestName))
 	if err != nil {
-		return nil
+		if errors.Is(err, os.ErrPermission) {
+			return nil, os.ErrPermission
+		}
+		return nil, nil
 	}
 	state := manifestState{
 		tables:  make(map[struct{ level, number uint64 }]bool),
@@ -166,7 +175,7 @@ func liveLevelDBFiles(dir string, names []string) []string {
 		}
 	})
 	if !valid || !state.hasLogNum || !state.hasNext || !state.hasLastSeq {
-		return nil
+		return nil, nil
 	}
 	liveTables := make(map[uint64]bool, len(state.tables))
 	for t := range state.tables {
@@ -187,7 +196,7 @@ func liveLevelDBFiles(dir string, names []string) []string {
 			selected = append(selected, name)
 		}
 	}
-	return selected
+	return selected, nil
 }
 
 func (m *manifestState) apply(data []byte) bool {
@@ -278,6 +287,13 @@ func (m *manifestState) apply(data []byte) bool {
 	return true
 }
 
+var levelDBCRC32Table = crc32.MakeTable(crc32.Castagnoli)
+
+func levelDBMaskedCRC32(data []byte) uint32 {
+	crc := crc32.Checksum(data, levelDBCRC32Table)
+	return ((crc >> 15) | (crc << 17)) + 0xa282ead8
+}
+
 func visitLevelDBLogRecords(data []byte, visit func([]byte)) {
 	var buf []byte
 	fragmented := false
@@ -285,23 +301,23 @@ func visitLevelDBLogRecords(data []byte, visit func([]byte)) {
 		blockEnd := min(off+levelDBBlockSize, len(data))
 		pos := off
 		for pos+7 <= blockEnd {
+			wantCRC := binary.LittleEndian.Uint32(data[pos : pos+4])
 			length := int(binary.LittleEndian.Uint16(data[pos+4 : pos+6]))
 			recType := data[pos+6]
 			pos += 7
-			if length == 0 {
-				if recType == 2 {
-					fragmented = true
-					buf = buf[:0]
-				} else if recType == 0 {
-					break
-				}
-				continue
+			if length == 0 && recType == 0 {
+				break
 			}
 			if pos+length > blockEnd {
 				break
 			}
 			chunk := data[pos : pos+length]
 			pos += length
+			if levelDBMaskedCRC32(data[pos-length-1:pos]) != wantCRC {
+				fragmented = false
+				buf = buf[:0]
+				continue
+			}
 			switch recType {
 			case 1:
 				fragmented = false
@@ -337,7 +353,7 @@ func visitLevelDBWriteBatch(data []byte, visit func(levelDBEntry)) {
 	}
 	readBytes := func(off int) ([]byte, int, bool) {
 		n, next, ok := readVarint32(data, off)
-		if !ok || int(n) > len(data)-next {
+		if !ok || uint64(n) > uint64(len(data)-next) {
 			return nil, next, false
 		}
 		return data[next : next+int(n)], next + int(n), true
@@ -459,12 +475,12 @@ func parseLevelDBDataBlock(block []byte, internal bool, visit func(levelDBEntry)
 		if !ok {
 			return
 		}
-		if int(shared) > len(lastKey) || int(nonShared) > limit-next {
+		if uint64(shared) > uint64(len(lastKey)) || uint64(nonShared) > uint64(limit-next) {
 			return
 		}
 		lastKey = append(lastKey[:int(shared)], block[next:next+int(nonShared)]...)
 		off = next + int(nonShared)
-		if int(valLen) > limit-off {
+		if uint64(valLen) > uint64(limit-off) {
 			return
 		}
 		val := block[off : off+int(valLen)]
@@ -517,6 +533,9 @@ func decodeLocalStorageKeyFrom(data []byte, start int, requirePrefix bool) (stri
 		return "", "", false
 	}
 	origin := normalizeStorageKeyOrigin(originText)
+	if origin == "" {
+		return "", "", false
+	}
 	if !requirePrefix && !strings.Contains(origin, "://") && !strings.Contains(origin, ".") && origin != "localhost" && !strings.HasPrefix(origin, "localhost:") {
 		return "", "", false
 	}
@@ -526,6 +545,10 @@ func decodeLocalStorageKeyFrom(data []byte, start int, requirePrefix bool) (stri
 func normalizeStorageKeyOrigin(value string) string {
 	trimmed := strings.TrimSpace(value)
 	if idx := strings.IndexByte(trimmed, '^'); idx >= 0 {
+		// Ignore cross-site partitioned StorageKeys so they cannot shadow first-party entries.
+		if suffix := trimmed[idx+1:]; suffix != "" && suffix != "0" {
+			return ""
+		}
 		trimmed = trimmed[:idx]
 	}
 	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.Host != "" {

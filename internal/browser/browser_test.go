@@ -9,7 +9,6 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
-	"hash/crc32"
 	"math"
 	"os"
 	"path/filepath"
@@ -170,9 +169,7 @@ func encodeMozLZ4Literals(data []byte) []byte {
 
 func encodeLevelDBLogRecord(payload []byte) []byte {
 	var buf bytes.Buffer
-	crc := crc32.Checksum(append([]byte{1}, payload...), crc32.MakeTable(crc32.Castagnoli))
-	masked := ((crc >> 15) | (crc << 17)) + 0xa282ead8
-	binary.Write(&buf, binary.LittleEndian, masked)
+	binary.Write(&buf, binary.LittleEndian, levelDBMaskedCRC32(append([]byte{1}, payload...)))
 	binary.Write(&buf, binary.LittleEndian, uint16(len(payload)))
 	buf.WriteByte(1) // FULL
 	buf.Write(payload)
@@ -436,7 +433,7 @@ func TestGeckoCookiesSessionstoreAndLocalStorage(t *testing.T) {
 		t.Fatalf("unexpected container cookies: %+v", groups[1])
 	}
 
-	// Firefox LSNG data.sqlite with Snappy compression.
+	// Firefox LSNG data.sqlite with Snappy compression and UTF-8 non-ASCII value.
 	lsPath := filepath.Join(profileDir, "storage", "default", "https+++platform.openai.com", "ls", "data.sqlite")
 	if err := os.MkdirAll(filepath.Dir(lsPath), 0700); err != nil {
 		t.Fatal(err)
@@ -448,14 +445,34 @@ func TestGeckoCookiesSessionstoreAndLocalStorage(t *testing.T) {
 	if _, err := lsDB.Exec(`CREATE TABLE data (key TEXT, value BLOB, compression_type INTEGER, conversion_type INTEGER);`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lsDB.Exec(`INSERT INTO data VALUES ('oai-auth:onboard', ?, 1, 1)`, encodeSnappyRaw([]byte(`{"accessToken":"tok-gecko"}`))); err != nil {
+	if _, err := lsDB.Exec(`INSERT INTO data VALUES ('oai-auth:onboard', ?, 1, 1)`, encodeSnappyRaw([]byte(`{"accessToken":"tok-gecko-ç"}`))); err != nil {
 		t.Fatal(err)
 	}
 	lsDB.Close()
 
 	val, ok, err := readGeckoLSValue(lsPath, "oai-auth:onboard")
-	if err != nil || !ok || val != `{"accessToken":"tok-gecko"}` {
+	if err != nil || !ok || val != `{"accessToken":"tok-gecko-ç"}` {
 		t.Fatalf("unexpected gecko localStorage value: %q %v %v", val, ok, err)
+	}
+
+	// Firefox 142+ (PRAGMA user_version = 16) stores expiry in Unix milliseconds.
+	v16DBPath := filepath.Join(profileDir, "cookies-v16.sqlite")
+	v16DB, err := sql.Open("sqlite", v16DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v16DB.Exec(`PRAGMA user_version=16; CREATE TABLE moz_cookies (host TEXT, name TEXT, path TEXT, value TEXT, expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER, originAttributes TEXT);`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = v16DB.Exec(`INSERT INTO moz_cookies VALUES ('.google.com', 'OLD_MS', '/', 'old', ?, 1, 1, ''), ('.google.com', 'LIVE_MS', '/', 'live', ?, 1, 1, '')`,
+		now.Add(-time.Hour).UnixMilli(), now.Add(time.Hour).UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v16DB.Close()
+	v16Groups, err := readGeckoCookies(v16DBPath, t.TempDir(), []string{"google.com"}, now)
+	if err != nil || len(v16Groups) != 1 || len(v16Groups[0]) != 1 || v16Groups[0][0].Name != "LIVE_MS" {
+		t.Fatalf("unexpected v16 gecko cookies: %+v %v", v16Groups, err)
 	}
 }
 
@@ -573,9 +590,14 @@ func TestLevelDBLocalStorage(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sstDir, "CURRENT"), []byte("MANIFEST-000001\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	live := liveLevelDBFiles(sstDir, []string{"CURRENT", "MANIFEST-000001", "000005.ldb", "000009.ldb"})
-	if len(live) != 1 || live[0] != "000005.ldb" {
-		t.Fatalf("unexpected live files: %v", live)
+	live, err := liveLevelDBFiles(sstDir, []string{"CURRENT", "MANIFEST-000001", "000005.ldb", "000009.ldb"})
+	if err != nil || len(live) != 1 || live[0] != "000005.ldb" {
+		t.Fatalf("unexpected live files: %v %v", live, err)
+	}
+	// Cross-site partitioned StorageKeys must be rejected.
+	partKey := append([]byte("_https://platform.openai.com^0https://other.example\x00\x01"), []byte("oai-auth:onboard")...)
+	if _, _, ok := decodeLocalStorageKey(partKey); ok {
+		t.Fatal("cross-site partitioned key should be ignored")
 	}
 }
 
@@ -587,6 +609,8 @@ func TestHeaderSelectionAndSafety(t *testing.T) {
 		{Domain: "developers.google.com", HostOnly: false, Name: "sub", Path: "/benefits", Value: "3", Secure: true},
 		{Domain: "me.developers.google.com", HostOnly: true, Name: "wrongpath", Path: "/benefit", Value: "4", Secure: true},
 		{Domain: "me.developers.google.com", HostOnly: true, Name: "badval", Path: "/", Value: "a\r\nb", Secure: true},
+		{Domain: "me.developers.google.com", HostOnly: true, Name: "semicolon", Path: "/", Value: "x; sessionKey=evil", Secure: true},
+		{Domain: "me.developers.google.com", HostOnly: true, Name: "bad=name", Path: "/", Value: "x", Secure: true},
 		{Domain: "me.developers.google.com", HostOnly: true, Name: "expired", Path: "/", Value: "5", Expires: now.Add(-time.Second)},
 		{Domain: "othergoogle.com", HostOnly: false, Name: "spoof", Path: "/", Value: "6"},
 	}
@@ -597,5 +621,11 @@ func TestHeaderSelectionAndSafety(t *testing.T) {
 	}
 	if httpGot := Header(cookies, "http://me.developers.google.com/benefits", now); httpGot != "" {
 		t.Fatalf("secure cookies leaked over HTTP: %q", httpGot)
+	}
+	if domainMatches("notclaude.com", []string{"claude.com"}) || domainMatches("claude.com.example", []string{"claude.com"}) {
+		t.Fatal("domainMatches matched lookalike domain")
+	}
+	if !domainMatches(".claude.com", []string{"claude.com"}) || !domainMatches("platform.claude.com", []string{"claude.com"}) {
+		t.Fatal("domainMatches rejected valid domain")
 	}
 }

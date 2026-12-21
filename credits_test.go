@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -65,7 +66,11 @@ func writeTestLevelDB(t *testing.T, profileDir, origin, key, value string) {
 	wb.Write(rawVal)
 
 	var logRec bytes.Buffer
-	binary.Write(&logRec, binary.LittleEndian, uint32(0))
+	table := crc32.MakeTable(crc32.Castagnoli)
+	crc := crc32.Update(0, table, []byte{1})
+	crc = crc32.Update(crc, table, wb.Bytes())
+	masked := ((crc >> 15) | (crc << 17)) + 0xa282ead8
+	binary.Write(&logRec, binary.LittleEndian, masked)
 	binary.Write(&logRec, binary.LittleEndian, uint16(wb.Len()))
 	logRec.WriteByte(1)
 	logRec.Write(wb.Bytes())
@@ -166,7 +171,7 @@ func TestOpenAIFetch(t *testing.T) {
 		store:  browser.NewStore("default"),
 		client: rewriteClient(srv),
 	}
-	credits, renewal, err := f.fetchCodex(t.Context(), now)
+	credits, renewal, _, err := f.fetchCodex(t.Context(), now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,8 +181,18 @@ func TestOpenAIFetch(t *testing.T) {
 	if renewal != "2027-01-06" {
 		t.Fatalf("expected renewal 2027-01-06, got %q", renewal)
 	}
-	if got := parseOpenAIRenewal([]byte(`{"active_until":"2027-01-06T00:00:00Z","will_renew":false}`), now); got != "" {
-		t.Fatalf("expected empty renewal when will_renew is false, got %q", got)
+	if got, ok := parseOpenAIRenewal([]byte(`{"active_until":"2027-01-06T00:00:00Z","will_renew":false}`), now); !ok || got != "" {
+		t.Fatalf("expected authoritative empty renewal when will_renew is false, got %q %v", got, ok)
+	}
+}
+
+func TestMidnightUTCCalendarDate(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	origLocal := time.Local
+	time.Local = time.FixedZone("EST", -5*3600)
+	defer func() { time.Local = origLocal }()
+	if got, ok := parseOpenAIRenewal([]byte(`{"active_until":"2027-01-06T00:00:00Z","will_renew":true}`), now); !ok || got != "2027-01-06" {
+		t.Fatalf("expected UTC calendar date 2027-01-06, got %q %v", got, ok)
 	}
 }
 
@@ -228,7 +243,7 @@ func TestClaudeFetch(t *testing.T) {
 		store:  browser.NewStore("default"),
 		client: rewriteClient(srv),
 	}
-	credits, renewal, err := f.fetchClaude(t.Context(), now)
+	credits, renewal, _, err := f.fetchClaude(t.Context(), now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,8 +253,48 @@ func TestClaudeFetch(t *testing.T) {
 	if renewal != "2027-01-22" {
 		t.Fatalf("expected renewal 2027-01-22, got %q", renewal)
 	}
-	if got := parseClaudeRenewal([]byte(`{"status":"active","next_charge_date":"2027-01-22","plan_ending_at":"2027-01-22"}`), now); got != "" {
-		t.Fatalf("expected empty renewal for ending plan, got %q", got)
+	if got, ok := parseClaudeRenewal([]byte(`{"status":"active","next_charge_date":"2027-01-22","plan_ending_at":"2027-01-22"}`), now); !ok || got != "" {
+		t.Fatalf("expected authoritative empty renewal for ending plan, got %q %v", got, ok)
+	}
+	// Unparseable non-empty expires_at must skip the tranche rather than make it non-expiring.
+	items, err := parseClaudeCredits([]byte(`{"currency":"USD","promo_tranches":[{"program_id":"subscription_api_credit","granted_amount_minor_units":5000,"remaining_amount_minor_units":1000,"expires_at":"not-a-date"}]}`), now)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("expected unparseable expiry to be skipped, got %+v %v", items, err)
+	}
+	// Sub-cent grants must never round down to Granted: 0, while combined grants >= 0.5c stay.
+	if c := summarizeGrants([]grantItem{{currency: "USD", remaining: 0.004, granted: 0.004}}, now); c != nil {
+		t.Fatalf("expected sub-cent grant to be skipped, got %+v", c)
+	}
+	if c := summarizeGrants([]grantItem{
+		{currency: "USD", remaining: 0.004, granted: 0.004},
+		{currency: "USD", remaining: 0.004, granted: 0.004},
+	}, now); c == nil || c.Granted != 0.01 || c.Remaining != 0.01 {
+		t.Fatalf("expected combined sub-cent grants to sum to 0.01, got %+v", c)
+	}
+	// A 500 on one profile must prevent another profile's inactive response from clearing renewal.
+	errHome := setupTestEnv(t)
+	writeTestCookies(t, filepath.Join(chromeRoot(errHome), "Default"), now, [][4]string{
+		{".claude.ai", "sessionKey", "/", "sk-err"},
+	})
+	writeTestCookies(t, filepath.Join(chromeRoot(errHome), "Profile 1"), now, [][4]string{
+		{".claude.ai", "sessionKey", "/", "sk-none"},
+	})
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Cookie"), "sk-err") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if r.URL.Path == "/api/account" {
+			fmt.Fprint(w, `{"memberships":[{"organization":{"uuid":"org-1","capabilities":["chat"]}}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"status":"canceled"}`)
+	}))
+	defer errSrv.Close()
+	ef := creditFetcher{store: browser.NewStore("default"), client: rewriteClient(errSrv)}
+	eProfiles, _ := ef.store.CookieProfiles(t.Context(), []string{"claude.ai"}, []string{"sessionKey"})
+	if day, ok := ef.fetchClaudeRenewal(t.Context(), eProfiles, now); ok || day != "" {
+		t.Fatalf("expected non-authoritative renewal after sibling 500, got %q %v", day, ok)
 	}
 }
 
@@ -288,7 +343,7 @@ func TestAntigravityFetch(t *testing.T) {
 		store:  browser.NewStore("default"),
 		client: rewriteClient(srv),
 	}
-	credits, _, err := f.fetchAntigravity(t.Context(), now)
+	credits, _, _, err := f.fetchAntigravity(t.Context(), now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,8 +374,13 @@ func TestAntigravityFetch(t *testing.T) {
 	}))
 	defer unappliedSrv.Close()
 	uf := creditFetcher{store: browser.NewStore("default"), client: rewriteClient(unappliedSrv)}
-	if _, _, err := uf.fetchAntigravity(t.Context(), now); err == nil || !strings.Contains(err.Error(), "not applied") {
+	if _, _, _, err := uf.fetchAntigravity(t.Context(), now); err == nil || !strings.Contains(err.Error(), "not applied") {
 		t.Fatalf("expected unapplied credit error, got %v", err)
+	}
+	// Expired unapplied benefit before an active applied benefit must return the applied credit.
+	mixed := envelope(`[[[19,2,null,null,null,null,null,null,[1],[null,[1000000000,0],0,2]],[19,2,null,null,null,null,null,null,[1],[null,[1825588800,0],0,2,"",null,[["USD",20],["USD",15],"billingAccounts/Y"]]]]]`)
+	if got, wasUnapplied, err := parseGoogleDeveloperCredits([]byte(mixed), now); err != nil || wasUnapplied || got == nil || got.Remaining != 15 {
+		t.Fatalf("expected active applied credit after expired unapplied benefit, got %+v unapplied=%v err=%v", got, wasUnapplied, err)
 	}
 }
 
@@ -328,9 +388,9 @@ func TestCreditsCacheAndAccessDenied(t *testing.T) {
 	setupTestEnv(t)
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	calls := 0
-	fetchOK := func(_ context.Context, _ Provider, at time.Time) (*Credits, string, error) {
+	fetchOK := func(_ context.Context, _ Provider, at time.Time) (*Credits, string, bool, error) {
 		calls++
-		return &Credits{Currency: "USD", Remaining: 25, Granted: 50, Expires: "2027-01-01", CheckedAt: at.UTC()}, "2027-01-01", nil
+		return &Credits{Currency: "USD", Remaining: 25, Granted: 50, Expires: "2027-01-01", CheckedAt: at.UTC()}, "2027-01-01", true, nil
 	}
 
 	// First call populates cache and second call within 5m hits cache.
@@ -349,9 +409,9 @@ func TestCreditsCacheAndAccessDenied(t *testing.T) {
 	}
 
 	// Transient error preserves unexpired cached grant and caches backoff for 1m.
-	fetchErr := func(_ context.Context, _ Provider, _ time.Time) (*Credits, string, error) {
+	fetchErr := func(_ context.Context, _ Provider, _ time.Time) (*Credits, string, bool, error) {
 		calls++
-		return nil, "", errors.New("temporary failure")
+		return nil, "", false, errors.New("temporary failure")
 	}
 	c, r, err = readCreditsWith(t.Context(), "work", Codex, now.Add(10*time.Minute), false, fetchErr)
 	if err == nil || c == nil || c.Remaining != 25 || r != "2027-01-01" || calls != 3 {
@@ -362,10 +422,20 @@ func TestCreditsCacheAndAccessDenied(t *testing.T) {
 		t.Fatalf("expected 1m error backoff: err=%v calls=%d", err, calls)
 	}
 
-	// Access denial must never be persisted to meta.json.
-	denied := func(_ context.Context, _ Provider, _ time.Time) (*Credits, string, error) {
+	// Authoritative empty renewal clears stale renewal.json.
+	fetchNoRenew := func(_ context.Context, _ Provider, at time.Time) (*Credits, string, bool, error) {
 		calls++
-		return nil, "", fmt.Errorf("blocked: %w", browser.ErrAccessDenied)
+		return &Credits{Currency: "USD", Remaining: 25, Granted: 50, Expires: "2027-01-01", CheckedAt: at.UTC()}, "", true, nil
+	}
+	_, r, err = readCreditsWith(t.Context(), "work", Codex, now.Add(20*time.Minute), true, fetchNoRenew)
+	if err != nil || r != "" {
+		t.Fatalf("expected stale renewal to be cleared, got %q %v", r, err)
+	}
+
+	// Access denial and mid-flight cancellation must never be persisted to meta.json.
+	denied := func(_ context.Context, _ Provider, _ time.Time) (*Credits, string, bool, error) {
+		calls++
+		return nil, "", false, fmt.Errorf("blocked: %w", browser.ErrAccessDenied)
 	}
 	_, _, err = readCreditsWith(t.Context(), "denied-profile", Claude, now, false, denied)
 	if !errors.Is(err, browser.ErrAccessDenied) {
@@ -377,6 +447,15 @@ func TestCreditsCacheAndAccessDenied(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, "meta.json")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("access denial should not write meta.json, got %v", statErr)
+	}
+	canceled := func(_ context.Context, _ Provider, _ time.Time) (*Credits, string, bool, error) {
+		return nil, "", false, context.Canceled
+	}
+	if _, _, err = readCreditsWith(t.Context(), "denied-profile", Claude, now, false, canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "meta.json")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("cancellation should not write meta.json, got %v", statErr)
 	}
 }
 

@@ -18,7 +18,7 @@ func decompressMozLZ4(data []byte) ([]byte, bool) {
 		return nil, false
 	}
 	src := data[12:]
-	out := make([]byte, 0, expected)
+	out := make([]byte, 0, min(expected, max(len(src)*8, 4096)))
 	i := 0
 	for i < len(src) {
 		token := src[i]

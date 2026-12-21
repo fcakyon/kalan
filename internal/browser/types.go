@@ -143,7 +143,7 @@ func (c *keyCache) get(ctx context.Context, cacheKey string, load func(context.C
 	c.flights[cacheKey] = flight
 	c.mu.Unlock()
 
-	key, err := load(ctx)
+	key, err := load(context.WithoutCancel(ctx))
 	res := cachedKey{key: key, err: err}
 	if errors.Is(err, ErrAccessDenied) {
 		// Short TTL prevents duplicate prompts in one run while letting long-lived callers recover.
@@ -220,10 +220,11 @@ func (s *Store) CookieProfiles(ctx context.Context, domains, requiredCookies []s
 	now := s.now()
 	var profiles []CookieProfile
 	access := &AccessError{}
+	skipChromium := false
 
 	for _, root := range platformRoots(s.homes(), s.homeDirs != nil) {
 		if ctx.Err() != nil {
-			break
+			return profiles, ctx.Err()
 		}
 		switch root.Spec.Engine {
 		case engineWebKit:
@@ -234,7 +235,13 @@ func (s *Store) CookieProfiles(ctx context.Context, domains, requiredCookies []s
 			recordAccessError(access, root.Spec.Name, err)
 			profiles = append(profiles, filterCookieProfiles(found, requiredCookies, now)...)
 		case engineChromium:
+			if skipChromium {
+				continue
+			}
 			found, err := s.readChromiumCookieProfiles(ctx, root, domains, requiredCookies, now)
+			if errors.Is(err, ErrAccessDenied) {
+				skipChromium = true
+			}
 			recordAccessError(access, root.Spec.Name, err)
 			profiles = append(profiles, filterCookieProfiles(found, requiredCookies, now)...)
 		case engineGecko:
@@ -242,6 +249,9 @@ func (s *Store) CookieProfiles(ctx context.Context, domains, requiredCookies []s
 			recordAccessError(access, root.Spec.Name, err)
 			profiles = append(profiles, filterCookieProfiles(found, requiredCookies, now)...)
 		}
+	}
+	if ctx.Err() != nil {
+		return profiles, ctx.Err()
 	}
 	if access.any() {
 		return profiles, access
@@ -256,7 +266,7 @@ func (s *Store) LocalStorage(ctx context.Context, origin, key string) ([]Storage
 
 	for _, root := range platformRoots(s.homes(), s.homeDirs != nil) {
 		if ctx.Err() != nil {
-			break
+			return profiles, ctx.Err()
 		}
 		switch root.Spec.Engine {
 		case engineChromium:
@@ -268,6 +278,9 @@ func (s *Store) LocalStorage(ctx context.Context, origin, key string) ([]Storage
 			recordAccessError(access, root.Spec.Name, err)
 			profiles = append(profiles, found...)
 		}
+	}
+	if ctx.Err() != nil {
+		return profiles, ctx.Err()
 	}
 	if access.any() {
 		return profiles, access
@@ -359,7 +372,7 @@ func Header(cookies []Cookie, rawURL string, now time.Time) string {
 	}
 	var matched []match
 	for _, c := range cookies {
-		if c.Name == "" || strings.ContainsAny(c.Name, "\r\n;") || strings.ContainsAny(c.Value, "\r\n") {
+		if c.Name == "" || hasHeaderUnsafe(c.Name, "=;") || hasHeaderUnsafe(c.Value, ";") {
 			continue
 		}
 		if !c.Expires.IsZero() && !c.Expires.After(now) {
@@ -376,7 +389,7 @@ func Header(cookies []Cookie, rawURL string, now time.Time) string {
 			if host != domain {
 				continue
 			}
-		} else if host != domain && !strings.HasSuffix(host, "."+domain) {
+		} else if !hostMatchesDomain(host, domain) {
 			continue
 		}
 		cPath := c.Path
@@ -417,13 +430,23 @@ func pathMatches(reqPath, cookiePath string) bool {
 	return strings.HasSuffix(cookiePath, "/") || reqPath[len(cookiePath)] == '/'
 }
 
+func hasHeaderUnsafe(s, extra string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool {
+		return r < 0x20 || r == 0x7f || strings.ContainsRune(extra, r)
+	})
+}
+
+func hostMatchesDomain(host, domain string) bool {
+	return host == domain || (len(host) > len(domain) && host[len(host)-len(domain)-1] == '.' && strings.HasSuffix(host, domain))
+}
+
 func domainMatches(cookieDomain string, patterns []string) bool {
 	if len(patterns) == 0 {
 		return true
 	}
 	host := normalizeDomain(cookieDomain)
 	for _, raw := range patterns {
-		if needle := normalizeDomain(raw); needle != "" && strings.Contains(host, needle) {
+		if needle := normalizeDomain(raw); needle != "" && hostMatchesDomain(host, needle) {
 			return true
 		}
 	}
@@ -517,21 +540,17 @@ func copySQLite(srcPath string) (string, string, error) {
 		os.RemoveAll(tmpDir)
 		return "", "", err
 	}
-	for _, suffix := range []string{"-wal", "-shm"} {
-		sidecar, err := os.Open(srcPath + suffix)
-		if err != nil {
-			if errors.Is(err, os.ErrPermission) {
-				os.RemoveAll(tmpDir)
-				return "", "", err
-			}
-			continue
-		}
-		copyErr := streamCopy(sidecar, dstPath+suffix)
-		sidecar.Close()
-		if copyErr != nil && errors.Is(copyErr, os.ErrPermission) {
+	wal, err := os.Open(srcPath + "-wal")
+	if err == nil {
+		copyErr := streamCopy(wal, dstPath+"-wal")
+		wal.Close()
+		if copyErr != nil {
 			os.RemoveAll(tmpDir)
 			return "", "", copyErr
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		os.RemoveAll(tmpDir)
+		return "", "", err
 	}
 	return tmpDir, dstPath, nil
 }

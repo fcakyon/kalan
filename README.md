@@ -18,6 +18,7 @@ kalan --demo        # try it offline
 
 Kalan asks `codex`, `claude` and `agy` for usage in parallel. Each bar shows what’s left. The tick marks even spending over a quota window or dated grant. **+10pp** means you have ten percentage points more than that pace would leave.
 
+<a id="add-api-credits"></a>
 ## Subscription API credits
 
 Kalan reads signed-in browser sessions in read-only mode to fetch subscription API credits for all three platforms. No Chrome extension and no remote debugging port are needed.
@@ -35,7 +36,9 @@ On macOS, reading Safari or Chromium browser profiles requires Full Disk Access 
 <details>
 <summary>Profiles, privacy and the Go API</summary>
 
-`kalan --profile work` selects a separate local cache and filters browser profiles by directory name, display name or email. The default profile scans all discovered browser profiles. Sign in to the matching account in each provider CLI separately.
+`kalan --profile work` selects a separate local cache (1-40 lowercase letters, digits, underscores or hyphens) and filters Chromium profiles by directory or display name case-insensitively. The default profile scans all discovered browser profiles. Sign in to the matching account in each provider CLI separately.
+
+If you installed the earlier Chrome extension, you can remove it in `chrome://extensions` and delete the `com.fcakyon.kalan.json` native messaging host file.
 
 Only normalized amounts, currency, dates and cache metadata are written to disk under your user config directory. No cookies, JWTs, session keys or page text are saved.
 

@@ -95,8 +95,9 @@ func parseBinaryCookieRecord(page []byte, off int, domains []string, now time.Ti
 	limit := off + size
 	expRef := math.Float64frombits(binary.LittleEndian.Uint64(page[off+40 : off+48]))
 	var expires time.Time
-	if expRef > 0 && !math.IsNaN(expRef) && !math.IsInf(expRef, 0) && expRef < 1e10 {
-		expires = coreDataEpoch.Add(time.Duration(expRef * float64(time.Second)))
+	if expRef > 0 && !math.IsNaN(expRef) && !math.IsInf(expRef, 0) && expRef < 2e11 {
+		sec, frac := math.Modf(expRef)
+		expires = time.Unix(coreDataEpoch.Unix()+int64(sec), int64(frac*1e9)).UTC()
 		if !expires.After(now) {
 			return Cookie{}, false
 		}
