@@ -25,7 +25,7 @@ func interval(d time.Duration) string {
 }
 
 // The tick marks how much would remain at a constant spending rate.
-func meter(left, pace float64, ink, muted, reset string) string {
+func meter(left, pace float64, inks []string, muted, reset string) string {
 	const width = 18
 	fill := int(math.Round(left * width / 100))
 	tick := int(math.Round(pace * (width - 1) / 100))
@@ -34,7 +34,7 @@ func meter(left, pace float64, ink, muted, reset string) string {
 	for i := 0; i < width; i++ {
 		style, char := muted, '─'
 		if i < fill {
-			style, char = ink, '━'
+			style, char = inks[i*len(inks)/fill], '━'
 		}
 		if i == tick {
 			style, char = reset, '│'
@@ -50,21 +50,26 @@ func meter(left, pace float64, ink, muted, reset string) string {
 }
 
 func render(out io.Writer, reports []kalan.Report, now time.Time, color bool) {
+	styles := map[kalan.Provider]struct {
+		name string
+		inks []string
+	}{
+		kalan.Codex:       {"Codex", []string{"\033[38;5;111m"}},
+		kalan.Claude:      {"Claude", []string{"\033[38;5;215m"}},
+		kalan.Antigravity: {"Antigravity", []string{"\033[38;5;75m", "\033[38;5;75m", "\033[38;5;79m", "\033[38;5;221m", "\033[38;5;203m", "\033[38;5;141m", "\033[38;5;75m", "\033[38;5;75m"}},
+	}
 	for i, r := range reports {
 		if i > 0 {
 			fmt.Fprintln(out)
 		}
-		style := map[kalan.Provider]struct{ name, ink string }{
-			kalan.Codex:       {"Codex", "\033[38;5;121m"},
-			kalan.Claude:      {"Claude", "\033[38;5;215m"},
-			kalan.Antigravity: {"Antigravity", "\033[38;5;111m"},
-		}[r.Provider]
-		var ink, muted, reset string
+		style := styles[r.Provider]
+		inks := []string{""}
+		var muted, reset string
 		if color {
-			ink = style.ink
+			inks = style.inks
 			muted, reset = "\033[38;5;245m", "\033[0m"
 		}
-		fmt.Fprintf(out, "%s%s%s\n", ink, style.name, reset)
+		fmt.Fprintf(out, "%s%s%s\n", inks[0], style.name, reset)
 		for _, w := range r.Windows {
 			when := ""
 			if w.ResetsAt != nil {
@@ -76,7 +81,7 @@ func render(out io.Writer, reports []kalan.Report, now time.Time, color bool) {
 			} else {
 				tick = -100
 			}
-			fmt.Fprintf(out, "  %-18s  %s  %3.0f%%  %s%s%s\n", w.Label, meter(w.RemainingPercent, tick, ink, muted, reset), w.RemainingPercent, muted, when, reset)
+			fmt.Fprintf(out, "  %-18s  %s  %3.0f%%  %s%s%s\n", w.Label, meter(w.RemainingPercent, tick, inks, muted, reset), w.RemainingPercent, muted, when, reset)
 		}
 		if r.LimitsError != "" {
 			fmt.Fprintln(out, "  "+r.LimitsError)
@@ -95,7 +100,7 @@ func render(out io.Writer, reports []kalan.Report, now time.Time, color bool) {
 			if !ok {
 				tick = -100
 			}
-			fmt.Fprintf(out, "  %-18s  %s  %s  %s%s%s\n", "API credits", meter(100*c.Remaining/c.Granted, tick, ink, muted, reset), amount, muted, saved, reset)
+			fmt.Fprintf(out, "  %-18s  %s  %s  %s%s%s\n", "API credits", meter(100*c.Remaining/c.Granted, tick, inks, muted, reset), amount, muted, saved, reset)
 			if c.Expires != "" {
 				fmt.Fprintf(out, "  %sExpires %s%s\n", muted, c.Expires, reset)
 			}

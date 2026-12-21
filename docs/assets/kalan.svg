@@ -2,13 +2,15 @@
   <title>Kalan</title>
   <defs>
     <linearGradient id="sky" x2="0" y2="1">
-      <stop stop-color="#72d8ff"/><stop offset="1" stop-color="#2761ff"/>
+      <stop stop-color="#a0bcff"/><stop offset="1" stop-color="#4657ff"/>
     </linearGradient>
     <linearGradient id="ember" x2="0" y2="1">
       <stop stop-color="#ffbc82"/><stop offset="1" stop-color="#ef633b"/>
     </linearGradient>
-    <linearGradient id="aurora" x2="0" y2="1">
-      <stop stop-color="#a592ff"/><stop offset=".45" stop-color="#539aff"/><stop offset="1" stop-color="#30edb4"/>
+    <linearGradient id="aurora" gradientUnits="userSpaceOnUse" x1="12" y1="49" x2="54" y2="25">
+      <stop stop-color="#368cff"/><stop offset=".29" stop-color="#408df8"/>
+      <stop offset=".47" stop-color="#ff5943"/><stop offset=".61" stop-color="#ffbd38"/>
+      <stop offset=".76" stop-color="#52c884"/><stop offset="1" stop-color="#368cff"/>
     </linearGradient>
     <path id="arm" d="M12 49V31a17 17 0 0 1 25.5-14.722L54 25.805"/>
   </defs>
