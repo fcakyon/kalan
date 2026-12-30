@@ -80,6 +80,11 @@ func (c Credits) DisplayExpiry() string {
 	return formatCalendarDate(c.Expires)
 }
 
+// DisplayRenewal formats a renewal timestamp as a calendar date.
+func (r Report) DisplayRenewal() string {
+	return formatCalendarDate(r.Renews)
+}
+
 func formatCalendarDate(raw string) string {
 	if len(raw) == len(time.DateOnly) {
 		return raw
@@ -115,37 +120,72 @@ func monthlyCycle(base, now time.Time) (time.Time, time.Time) {
 	return cand, clampedMonth(base, delta+1)
 }
 
+type creditWindow struct {
+	start    time.Time
+	end      time.Time
+	dateOnly bool
+	capped   bool
+}
+
+func creditCycle(provider Provider, c *Credits, now time.Time) (creditWindow, bool) {
+	if c == nil {
+		return creditWindow{}, false
+	}
+	start, startErr := date(c.Issued)
+	expEnd, endErr := c.expiration()
+	if (c.Issued != "" && startErr != nil) || (c.Expires != "" && endErr != nil) {
+		return creditWindow{}, false
+	}
+	if provider != Antigravity || (startErr == nil && endErr == nil && expEnd.Sub(start) <= 45*24*time.Hour) {
+		if startErr != nil || endErr != nil || now.Before(start) || !now.Before(expEnd) {
+			return creditWindow{}, false
+		}
+		return creditWindow{start: start, end: expEnd, dateOnly: len(c.Expires) == len(time.DateOnly)}, true
+	}
+	if (startErr == nil && now.Before(start)) || (endErr == nil && !now.Before(expEnd)) {
+		return creditWindow{}, false
+	}
+	anchor := start
+	dateOnly := len(c.Issued) == len(time.DateOnly)
+	if startErr != nil {
+		if endErr != nil {
+			return creditWindow{}, false
+		}
+		// Anchor date-only expiry on the exclusive end day so the last valid day does not wrap.
+		anchor = expEnd
+		dateOnly = len(c.Expires) == len(time.DateOnly)
+	}
+	start, end := monthlyCycle(anchor, now)
+	capped := false
+	if endErr == nil && end.After(expEnd) {
+		end = expEnd
+		capped = true
+	}
+	if !now.Before(end) || !start.Before(end) {
+		return creditWindow{}, false
+	}
+	return creditWindow{start: start, end: end, dateOnly: dateOnly, capped: capped}, true
+}
+
+func antigravityRenewal(c *Credits, now time.Time) string {
+	w, ok := creditCycle(Antigravity, c, now)
+	if !ok || w.capped {
+		return ""
+	}
+	if w.dateOnly {
+		return w.end.Format(time.DateOnly)
+	}
+	return w.end.UTC().Format(time.RFC3339)
+}
+
 // CreditPaceRemaining uses the lifetime of a dated grant. Google annual
 // benefits pace across the monthly cycle anchored on the grant anniversary.
 func (r Report) CreditPaceRemaining(now time.Time) (float64, bool) {
-	c := r.Credits
-	if c == nil {
+	w, ok := creditCycle(r.Provider, r.Credits, now)
+	if !ok {
 		return 0, false
 	}
-	start, startErr := date(c.Issued)
-	end, endErr := c.expiration()
-	if (c.Issued != "" && startErr != nil) || (c.Expires != "" && endErr != nil) {
-		return 0, false
-	}
-	if r.Provider != Antigravity || (startErr == nil && endErr == nil && end.Sub(start) <= 45*24*time.Hour) {
-		if startErr != nil || endErr != nil || now.Before(start) || !now.Before(end) {
-			return 0, false
-		}
-	} else {
-		if (startErr == nil && now.Before(start)) || (endErr == nil && !now.Before(end)) {
-			return 0, false
-		}
-		anchor := start
-		if startErr != nil {
-			if endErr != nil {
-				return 0, false
-			}
-			// Anchor date-only expiry on the exclusive end day so the last valid day does not wrap.
-			anchor = end
-		}
-		start, end = monthlyCycle(anchor, now)
-	}
-	return 100 * float64(end.Sub(now)) / float64(end.Sub(start)), true
+	return 100 * float64(w.end.Sub(now)) / float64(w.end.Sub(w.start)), true
 }
 
 // ReadCredits returns cached API credits when fresh, otherwise refreshes from local browser sessions.
@@ -181,12 +221,15 @@ func readCreditsWith(
 		return json.Unmarshal(b, dest)
 	}
 	var (
-		grant   *Credits
-		renewal string
-		meta    *syncMeta
+		grant      *Credits
+		renewal    string
+		renewalErr error
+		meta       *syncMeta
 	)
 	grantErr := read("grant.json", &grant)
-	renewalErr := read("renewal.json", &renewal)
+	if provider != Antigravity {
+		renewalErr = read("renewal.json", &renewal)
+	}
 	_ = read("meta.json", &meta)
 	if grantErr != nil {
 		grant = nil
@@ -213,17 +256,23 @@ func readCreditsWith(
 			renewal = ""
 		}
 	}
+	cachedRenewal := func() string {
+		if provider == Antigravity {
+			return antigravityRenewal(grant, now)
+		}
+		return renewal
+	}
 	if !force && meta != nil && !meta.CheckedAt.IsZero() {
 		age := now.Sub(meta.CheckedAt)
 		if meta.OK && age >= 0 && age < creditsCacheTTL {
-			return grant, renewal, errors.Join(grantErr, renewalErr)
+			return grant, cachedRenewal(), errors.Join(grantErr, renewalErr)
 		}
 		if !meta.OK && age >= 0 && age < creditsErrorTTL && meta.Error != "" {
-			return grant, renewal, errors.Join(grantErr, renewalErr, errors.New(meta.Error))
+			return grant, cachedRenewal(), errors.Join(grantErr, renewalErr, errors.New(meta.Error))
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return grant, renewal, err
+		return grant, cachedRenewal(), err
 	}
 	newGrant, newRenewal, renewalOK, fetchErr := fetch(ctx, provider, now)
 	if fetchErr != nil {
@@ -231,7 +280,10 @@ func readCreditsWith(
 		if ctx.Err() == nil && !errors.Is(fetchErr, browser.ErrAccessDenied) && !errors.Is(fetchErr, context.Canceled) && !errors.Is(fetchErr, context.DeadlineExceeded) {
 			_ = writeJSON(dir, "meta.json", syncMeta{CheckedAt: now.UTC(), OK: false, Error: fetchErr.Error()})
 		}
-		return grant, renewal, fetchErr
+		return grant, cachedRenewal(), fetchErr
+	}
+	if provider == Antigravity {
+		renewal = antigravityRenewal(newGrant, now)
 	}
 	if newGrant != nil {
 		if err := writeJSON(dir, "grant.json", newGrant); err != nil {
@@ -240,7 +292,7 @@ func readCreditsWith(
 	} else if err := os.Remove(filepath.Join(dir, "grant.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, renewal, err
 	}
-	if renewalOK {
+	if provider != Antigravity && renewalOK {
 		if newRenewal != "" {
 			if err := writeJSON(dir, "renewal.json", newRenewal); err != nil {
 				return newGrant, newRenewal, err

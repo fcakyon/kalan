@@ -32,7 +32,8 @@ func example(p kalan.Provider, now time.Time) kalan.Report {
 		add("gemini-weekly", "Gemini weekly", 55, 10080, 2*24*time.Hour+9*time.Hour)
 		add("3p-5h", "Claude/GPT session", 24, 300, 1*time.Hour+6*time.Minute)
 		add("3p-weekly", "Claude/GPT weekly", 75, 10080, 2*24*time.Hour+9*time.Hour)
-		c.Granted, c.Expires = 25, day(100)
+		c.Granted, c.Issued, c.Expires = 25, day(-19), day(346)
+		r.Renews = day(11)
 	}
 	return r
 }

@@ -96,7 +96,11 @@ func writeTestCookies(t *testing.T, profileDir string, now time.Time, rows [][4]
 	if _, err := db.Exec(`CREATE TABLE meta (key TEXT, value TEXT); INSERT INTO meta VALUES ('version', '24'); CREATE TABLE cookies (host_key TEXT, name TEXT, path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, value TEXT, encrypted_value BLOB);`); err != nil {
 		t.Fatal(err)
 	}
-	exp := (now.Add(24*time.Hour).Unix() + 11644473600) * 1_000_000
+	expTime := now.Add(24 * time.Hour)
+	if wall := time.Now().Add(24 * time.Hour); wall.After(expTime) {
+		expTime = wall
+	}
+	exp := (expTime.Unix() + 11644473600) * 1_000_000
 	for _, r := range rows {
 		if _, err := db.Exec(`INSERT INTO cookies VALUES (?, ?, ?, ?, 0, 1, ?, NULL)`, r[0], r[1], r[2], exp, r[3]); err != nil {
 			t.Fatal(err)
@@ -662,6 +666,146 @@ func TestGrantPace(t *testing.T) {
 	undated := Report{Provider: Antigravity, Credits: &Credits{Currency: "USD", Remaining: 10, Granted: 20}}
 	if _, ok := undated.CreditPaceRemaining(gNow); ok {
 		t.Fatal("undated grant should have no pace")
+	}
+}
+
+func TestAntigravityRenewal(t *testing.T) {
+	live := &Credits{Currency: "TRY", Remaining: 0, Granted: 4983.71, Issued: "2026-11-07T10:49:38Z", Expires: "2027-11-07T10:49:38Z"}
+	got := antigravityRenewal(live, time.Date(2026, 12, 30, 1, 51, 0, 0, time.UTC))
+	if got != "2027-01-07T10:49:38Z" {
+		t.Fatalf("expected 2027-01-07T10:49:38Z, got %q", got)
+	}
+	if disp := (Report{Renews: got}).DisplayRenewal(); disp != "2027-01-07" {
+		t.Fatalf("expected display renewal 2027-01-07, got %q", disp)
+	}
+
+	// Exact monthly boundary rollover.
+	if r := antigravityRenewal(live, time.Date(2027, 1, 7, 10, 49, 37, 0, time.UTC)); r != "2027-01-07T10:49:38Z" {
+		t.Fatalf("expected 2027-01-07T10:49:38Z before boundary, got %q", r)
+	}
+	if r := antigravityRenewal(live, time.Date(2027, 1, 7, 10, 49, 38, 0, time.UTC)); r != "2027-02-07T10:49:38Z" {
+		t.Fatalf("expected 2027-02-07T10:49:38Z at boundary, got %q", r)
+	}
+
+	// Month-12 exact anniversary matches Expires without capping.
+	if r := antigravityRenewal(live, time.Date(2027, 10, 20, 12, 0, 0, 0, time.UTC)); r != "2027-11-07T10:49:38Z" {
+		t.Fatalf("expected 2027-11-07T10:49:38Z in month 12, got %q", r)
+	}
+
+	// Day-31 clamping in February and recovery in March.
+	day31 := &Credits{Issued: "2026-12-31T00:00:00Z", Expires: "2027-12-31T00:00:00Z"}
+	if r := antigravityRenewal(day31, time.Date(2027, 2, 15, 12, 0, 0, 0, time.UTC)); r != "2027-02-28T00:00:00Z" {
+		t.Fatalf("expected clamped Feb renewal 2027-02-28T00:00:00Z, got %q", r)
+	}
+	if r := antigravityRenewal(day31, time.Date(2027, 3, 1, 12, 0, 0, 0, time.UTC)); r != "2027-03-31T00:00:00Z" {
+		t.Fatalf("expected March renewal 2027-03-31T00:00:00Z, got %q", r)
+	}
+
+	// Date-only Expires without Issued anchors on the exclusive end day.
+	dateOnly := &Credits{Expires: "2027-11-20"}
+	if r := antigravityRenewal(dateOnly, time.Date(2027, 1, 10, 12, 0, 0, 0, time.Local)); r != "2027-01-21" {
+		t.Fatalf("expected 2027-01-21 in Jan, got %q", r)
+	}
+	if r := antigravityRenewal(dateOnly, time.Date(2027, 11, 20, 12, 0, 0, 0, time.Local)); r != "2027-11-21" {
+		t.Fatalf("expected 2027-11-21 on last valid day, got %q", r)
+	}
+
+	// Early non-anniversary expiry suppresses renewal while pacing to the capped expiry.
+	capped := &Credits{Issued: "2026-11-07T10:49:38Z", Expires: "2027-10-20T10:49:38Z"}
+	cappedNow := time.Date(2027, 10, 15, 12, 0, 0, 0, time.UTC)
+	if r := antigravityRenewal(capped, cappedNow); r != "" {
+		t.Fatalf("expected empty renewal when capped by expiry, got %q", r)
+	}
+	if pace, ok := (Report{Provider: Antigravity, Credits: capped}).CreditPaceRemaining(cappedNow); !ok || pace <= 0 || pace >= 50 {
+		t.Fatalf("expected pace strictly between 0 and 50, got %v %v", pace, ok)
+	}
+
+	// Final valid day of a date-only annual grant suppresses renewal and paces across that day.
+	annualDateOnly := &Credits{Issued: "2026-11-07", Expires: "2027-11-07"}
+	finalDay := time.Date(2027, 11, 7, 12, 0, 0, 0, time.Local)
+	if r := antigravityRenewal(annualDateOnly, finalDay); r != "" {
+		t.Fatalf("expected empty renewal on final valid day, got %q", r)
+	}
+	if pace, ok := (Report{Provider: Antigravity, Credits: annualDateOnly}).CreditPaceRemaining(finalDay); !ok || pace != 50 {
+		t.Fatalf("expected 50%% pace on final valid day, got %v %v", pace, ok)
+	}
+
+	// Short (<= 45d) grant uses its exclusive expiry date.
+	short := &Credits{Issued: "2028-01-01", Expires: "2028-01-31"}
+	if r := antigravityRenewal(short, time.Date(2028, 1, 16, 12, 0, 0, 0, time.Local)); r != "2028-02-01" {
+		t.Fatalf("expected 2028-02-01 for short grant, got %q", r)
+	}
+
+	// Expired, future, undated, and malformed grants return empty renewal.
+	for _, c := range []*Credits{
+		nil,
+		{Issued: "2025-11-07T10:49:38Z", Expires: "2026-11-07T10:49:38Z"},
+		{Issued: "2027-01-01T00:00:00Z", Expires: "2028-01-01T00:00:00Z"},
+		{Currency: "TRY", Remaining: 10, Granted: 20},
+		{Issued: "bad-date", Expires: "2027-11-07T10:49:38Z"},
+	} {
+		if r := antigravityRenewal(c, time.Date(2026, 12, 30, 1, 51, 0, 0, time.UTC)); r != "" {
+			t.Fatalf("expected empty renewal for %+v, got %q", c, r)
+		}
+	}
+
+	// Cache behavior for Antigravity: upgrade without renewal.json, monthly rollover, and transient error.
+	setupTestEnv(t)
+	dir, err := creditDir("ag-cache", Antigravity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachedGrant := &Credits{
+		Currency:  "TRY",
+		Remaining: 0,
+		Granted:   4983.71,
+		Issued:    "2026-11-07T10:49:38Z",
+		Expires:   "2027-11-07T10:49:38Z",
+		CheckedAt: time.Date(2026, 12, 30, 1, 50, 0, 0, time.UTC),
+	}
+	if err := writeJSON(dir, "grant.json", cachedGrant); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(dir, "meta.json", syncMeta{CheckedAt: cachedGrant.CheckedAt, OK: true}); err != nil {
+		t.Fatal(err)
+	}
+	noCall := func(context.Context, Provider, time.Time) (*Credits, string, bool, error) {
+		t.Fatal("unexpected fetch on warm cache")
+		return nil, "", false, nil
+	}
+	c, r, err := readCreditsWith(t.Context(), "ag-cache", Antigravity, time.Date(2026, 12, 30, 1, 51, 0, 0, time.UTC), false, noCall)
+	if err != nil || c == nil || r != "2027-01-07T10:49:38Z" {
+		t.Fatalf("expected warm-cache upgrade renewal 2027-01-07T10:49:38Z, got %+v %q %v", c, r, err)
+	}
+
+	rolloverChecked := time.Date(2027, 1, 7, 10, 48, 0, 0, time.UTC)
+	if err := writeJSON(dir, "meta.json", syncMeta{CheckedAt: rolloverChecked, OK: true}); err != nil {
+		t.Fatal(err)
+	}
+	c, r, err = readCreditsWith(t.Context(), "ag-cache", Antigravity, time.Date(2027, 1, 7, 10, 50, 0, 0, time.UTC), false, noCall)
+	if err != nil || c == nil || r != "2027-02-07T10:49:38Z" {
+		t.Fatalf("expected warm-cache rollover renewal 2027-02-07T10:49:38Z, got %+v %q %v", c, r, err)
+	}
+
+	fetchErr := func(context.Context, Provider, time.Time) (*Credits, string, bool, error) {
+		return nil, "", false, errors.New("temporary failure")
+	}
+	c, r, err = readCreditsWith(t.Context(), "ag-cache", Antigravity, time.Date(2027, 1, 8, 12, 0, 0, 0, time.UTC), false, fetchErr)
+	if err == nil || c == nil || r != "2027-02-07T10:49:38Z" {
+		t.Fatalf("expected active renewal on transient error, got %+v %q %v", c, r, err)
+	}
+
+	fetchOK := func(_ context.Context, _ Provider, at time.Time) (*Credits, string, bool, error) {
+		fresh := *cachedGrant
+		fresh.CheckedAt = at.UTC()
+		return &fresh, "", false, nil
+	}
+	c, r, err = readCreditsWith(t.Context(), "ag-cache", Antigravity, time.Date(2027, 1, 8, 12, 0, 0, 0, time.UTC), true, fetchOK)
+	if err != nil || c == nil || r != "2027-02-07T10:49:38Z" {
+		t.Fatalf("expected derived renewal on fresh fetch, got %+v %q %v", c, r, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "renewal.json")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Antigravity should not write renewal.json, got %v", statErr)
 	}
 }
 
