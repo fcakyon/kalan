@@ -112,10 +112,10 @@ func render(out io.Writer, reports []kalan.Report, now time.Time, color bool) {
 		}
 		if r.Renews != "" {
 			label := "Plan renews"
-			if r.Provider == kalan.Claude {
+			if r.Provider == kalan.Claude || r.Provider == kalan.Antigravity {
 				label = "Next credit"
 			}
-			fmt.Fprintf(out, "  %s%s %s%s\n", muted, label, r.Renews, reset)
+			fmt.Fprintf(out, "  %s%s %s%s\n", muted, label, r.DisplayRenewal(), reset)
 		}
 	}
 }
