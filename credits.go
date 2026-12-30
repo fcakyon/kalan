@@ -124,7 +124,7 @@ type creditWindow struct {
 	start    time.Time
 	end      time.Time
 	dateOnly bool
-	capped   bool
+	renews   bool
 }
 
 func creditCycle(provider Provider, c *Credits, now time.Time) (creditWindow, bool) {
@@ -140,7 +140,7 @@ func creditCycle(provider Provider, c *Credits, now time.Time) (creditWindow, bo
 		if startErr != nil || endErr != nil || now.Before(start) || !now.Before(expEnd) {
 			return creditWindow{}, false
 		}
-		return creditWindow{start: start, end: expEnd, dateOnly: len(c.Expires) == len(time.DateOnly)}, true
+		return creditWindow{start: start, end: expEnd}, true
 	}
 	if (startErr == nil && now.Before(start)) || (endErr == nil && !now.Before(expEnd)) {
 		return creditWindow{}, false
@@ -156,20 +156,20 @@ func creditCycle(provider Provider, c *Credits, now time.Time) (creditWindow, bo
 		dateOnly = len(c.Expires) == len(time.DateOnly)
 	}
 	start, end := monthlyCycle(anchor, now)
-	capped := false
+	renews := true
 	if endErr == nil && end.After(expEnd) {
 		end = expEnd
-		capped = true
+		renews = false
 	}
 	if !now.Before(end) || !start.Before(end) {
 		return creditWindow{}, false
 	}
-	return creditWindow{start: start, end: end, dateOnly: dateOnly, capped: capped}, true
+	return creditWindow{start: start, end: end, dateOnly: dateOnly, renews: renews}, true
 }
 
 func antigravityRenewal(c *Credits, now time.Time) string {
 	w, ok := creditCycle(Antigravity, c, now)
-	if !ok || w.capped {
+	if !ok || !w.renews {
 		return ""
 	}
 	if w.dateOnly {

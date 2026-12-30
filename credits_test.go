@@ -730,10 +730,10 @@ func TestAntigravityRenewal(t *testing.T) {
 		t.Fatalf("expected 50%% pace on final valid day, got %v %v", pace, ok)
 	}
 
-	// Short (<= 45d) grant uses its exclusive expiry date.
+	// Short (<= 45d) grant does not report expiry as a renewal.
 	short := &Credits{Issued: "2028-01-01", Expires: "2028-01-31"}
-	if r := antigravityRenewal(short, time.Date(2028, 1, 16, 12, 0, 0, 0, time.Local)); r != "2028-02-01" {
-		t.Fatalf("expected 2028-02-01 for short grant, got %q", r)
+	if r := antigravityRenewal(short, time.Date(2028, 1, 16, 12, 0, 0, 0, time.Local)); r != "" {
+		t.Fatalf("expected empty renewal for short grant, got %q", r)
 	}
 
 	// Expired, future, undated, and malformed grants return empty renewal.

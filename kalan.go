@@ -52,7 +52,7 @@ type Report struct {
 	Provider     Provider `json:"provider"`
 	Windows      []Window `json:"windows,omitempty"`
 	Credits      *Credits `json:"credits,omitempty"`
-	Renews       string   `json:"renews,omitempty"`
+	Renews       string   `json:"renews,omitempty"` // YYYY-MM-DD or RFC3339. Use DisplayRenewal for calendar display.
 	LimitsError  string   `json:"limitsError,omitempty"`
 	CreditsError string   `json:"creditsError,omitempty"`
 }
